@@ -30,7 +30,7 @@ func TestDialInfo(t *testing.T) {
 	conn, err := Dial(ctx, []addresses.CCBContact{dead.contact(), work.contact()}, DialOptions{
 		Security:   plaintextSec(),
 		ListenAddr: "127.0.0.1:0",
-		Stagger:    -1, // one broker at a time, so both are tried when the dead one goes first
+		Stagger:    50 * time.Millisecond, // the dead broker never answers; start the next one soon
 		Info:       &info,
 	})
 	if err != nil {
