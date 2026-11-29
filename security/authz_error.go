@@ -112,6 +112,10 @@ type CommandRefusedError struct {
 	// Command is the command the peer negotiated.
 	Command int
 	Err     error
+	// Negotiation is the session the refused command arrived on, which was
+	// not cached: who the peer authenticated as, how, and the trace context
+	// it sent. Read it; do not change it.
+	Negotiation *SecurityNegotiation
 }
 
 func (e *CommandRefusedError) Error() string { return e.Err.Error() }

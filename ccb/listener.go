@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
+	"github.com/htcondor/cedar/rpctrace"
 	"github.com/htcondor/cedar/security"
 	"github.com/htcondor/cedar/stream"
 )
@@ -26,6 +27,14 @@ type InboundMeta struct {
 	Route             string
 	OriginalRequester string
 	PriorHop          string
+
+	// Trace is the trace context the broker forwarded with the request
+	// (AttrCCBTraceParent), zero when it forwarded none, as a C++ broker
+	// never does. TraceProtected reports whether the registration connection
+	// it arrived on is encrypted. The requester's own trace context reaches
+	// the handler independently, in the handshake it then sends on conn.
+	Trace          rpctrace.TraceContext
+	TraceProtected bool
 }
 
 // ConnHandler is called with each inbound reverse connection a Listener
@@ -87,6 +96,15 @@ type ListenerConfig struct {
 	// the broker. It does not apply to the registration dial to the
 	// configured brokers, nor when Dial supplies a carrier.
 	DialControl func(network, address string, c syscall.RawConn) error
+
+	// TraceReverseConnect, if set, is called for each CCB_REQUEST the
+	// listener acts on, before it dials back, so the embedder can record the
+	// reverse connection as a span. ctx carries the forwarded trace context
+	// (rpctrace.TraceContextFromContext) only when req.TraceProtected. The
+	// returned function, if non-nil, is called once with how the dial and
+	// the hello went, before the connection is handed to Handler. It must not
+	// block.
+	TraceReverseConnect func(ctx context.Context, req TracedReverseConnect) func(ReverseConnectResult)
 }
 
 // SplitBrokerList splits a CCB broker list as written in configuration (e.g.
@@ -223,6 +241,7 @@ type brokerReg struct {
 	cookie          string // reconnect cookie
 	brokerStreaming bool
 	registered      bool
+	encrypted       bool // the registration stream is encrypted
 }
 
 func (r *brokerReg) getContact() string {
@@ -332,6 +351,7 @@ func (r *brokerReg) register(ctx context.Context) error {
 	r.cookie = AdString(reply, AttrClaimID)
 	r.brokerStreaming = streaming
 	r.registered = true
+	r.encrypted = s.IsEncrypted()
 	r.mu.Unlock()
 	return nil
 }
@@ -395,9 +415,17 @@ func (r *brokerReg) handleRequest(ctx context.Context, ad *classad.ClassAd) {
 	// hop out, which we know from our own configuration. The address the broker
 	// named is its own and tells us nothing, and a registrant reached through a
 	// relay cannot route to it -- the only address it can dial is r.addr.
-	if proxied, ok := AdBool(ad, AttrCCBProxyMode); ok && proxied {
+	proxied, _ := AdBool(ad, AttrCCBProxyMode)
+	if proxied {
 		myAddr = r.addr
 	}
+
+	trace, _ := TraceParentFromAd(ad)
+	r.mu.Lock()
+	protected := r.encrypted
+	r.mu.Unlock()
+	finish := r.traceReverseConnect(ctx, TracedReverseConnect{Broker: r.addr, Proxied: proxied, Trace: trace, TraceProtected: protected})
+	var rc ReverseConnectResult
 
 	dialCtx, cancel := context.WithTimeout(ctx, r.cfg.DialTimeout)
 	defer cancel()
@@ -406,8 +434,14 @@ func (r *brokerReg) handleRequest(ctx context.Context, ad *classad.ClassAd) {
 	// address so the broker can splice us to the requester. When that broker is
 	// behind a shared port, myAddr is a shared-port sinful, so dial through the
 	// shared-port-aware helper rather than a plain TCP dial.
+	dialStart := time.Now()
 	s, err := dialBrokerWith(dialCtx, myAddr, "ccb-reverse-connect", brokerDial{carrier: r.cfg.Dial, control: r.cfg.DialControl})
+	rc.Dial = time.Since(dialStart)
 	if err != nil {
+		if finish != nil {
+			rc.Class = rpctrace.ErrorDial
+			finish(rc)
+		}
 		_ = result.Set(AttrResult, false)
 		_ = result.Set(AttrErrorString, "failed to connect: "+err.Error())
 		_ = r.writeToBroker(ctx, result)
@@ -415,7 +449,14 @@ func (r *brokerReg) handleRequest(ctx context.Context, ad *classad.ClassAd) {
 	}
 	conn := s.GetConnection()
 
-	if err := WriteReverseConnect(dialCtx, s, connectID, requestID, myAddr); err != nil {
+	helloStart := time.Now()
+	err = WriteReverseConnect(dialCtx, s, connectID, requestID, myAddr)
+	rc.Hello = time.Since(helloStart)
+	if err != nil {
+		if finish != nil {
+			rc.Class = rpctrace.ErrorDial
+			finish(rc)
+		}
 		_ = conn.Close()
 		_ = result.Set(AttrResult, false)
 		_ = result.Set(AttrErrorString, "failed to send reverse-connect: "+err.Error())
@@ -427,11 +468,17 @@ func (r *brokerReg) handleRequest(ctx context.Context, ad *classad.ClassAd) {
 	// route/audit the broker forwarded (a non-empty Route means the user is an
 	// intermediate CCB and should recurse rather than serve a command). They own
 	// the conn.
+	if finish != nil {
+		rc.HelloWritten = true
+		finish(rc)
+	}
 	if r.cfg.Handler != nil {
 		meta := InboundMeta{
 			Route:             AdString(ad, AttrCCBRoute),
 			OriginalRequester: AdString(ad, AttrCCBOriginalRequester),
 			PriorHop:          AdString(ad, AttrCCBPriorHop),
+			Trace:             trace,
+			TraceProtected:    protected,
 		}
 		go r.cfg.Handler(conn, meta)
 	} else {

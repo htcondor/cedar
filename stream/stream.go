@@ -110,7 +110,22 @@ type Stream struct {
 	// IsConnected() report false after a close. It is atomic because Close may
 	// be called from a goroutine other than the one reading IsConnected.
 	closed atomic.Bool
+
+	// bytesSent and bytesReceived count the frame bytes, headers included,
+	// this stream has written and read, as they went over the wire. They are
+	// atomic so a trace hook may read them from another goroutine.
+	bytesSent     atomic.Uint64
+	bytesReceived atomic.Uint64
 }
+
+// BytesSent returns the bytes this stream has written to its connection:
+// frame headers and frame bodies as they went over the wire (after
+// encryption). Counting starts when the stream is created.
+func (s *Stream) BytesSent() uint64 { return s.bytesSent.Load() }
+
+// BytesReceived returns the bytes this stream has read from its connection,
+// counted as BytesSent counts them.
+func (s *Stream) BytesReceived() uint64 { return s.bytesReceived.Load() }
 
 // CEDAR protocol constants based on HTCondor's reli_sock.cpp
 const (
@@ -303,6 +318,7 @@ func (s *Stream) sendMessageWithEnd(ctx context.Context, data []byte, end byte) 
 	if err := s.writeWithContext(ctx, frame); err != nil {
 		return fmt.Errorf("failed to write frame: %w", err)
 	}
+	s.bytesSent.Add(uint64(len(frame)))
 
 	return nil
 }
@@ -336,6 +352,7 @@ func (s *Stream) ReceiveFrameWithEnd(ctx context.Context) ([]byte, byte, error) 
 	// A full header means the peer answered; a later failure is no longer
 	// "the daemon never responded".
 	s.receivedFrame = true
+	s.bytesReceived.Add(NormalHeaderSize)
 
 	// Extract end flag and message length
 	endFlag := header[0]
@@ -374,6 +391,7 @@ func (s *Stream) ReceiveFrameWithEnd(ctx context.Context) ([]byte, byte, error) 
 	if err := s.readWithContext(ctx, messageData); err != nil {
 		return nil, 0, fmt.Errorf("failed to read message data: %w", err)
 	}
+	s.bytesReceived.Add(uint64(messageLength))
 
 	// Decrypt data if encryption is enabled using AAD. The condition mirrors
 	// sendMessageWithEnd's, so a frame the sender wrote in the clear with a key

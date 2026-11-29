@@ -62,6 +62,10 @@ type Conn struct {
 	// RemoteAddr is the peer's network address.
 	RemoteAddr string
 
+	// trace is the command's trace, reported by FinishTrace or when the
+	// handler returns.
+	trace serverTrace
+
 	// keepAlive, set via KeepAlive, asks the server to keep the connection open
 	// after this handler and read a follow-on command integer on the same
 	// (already-established) session -- HTCondor's persistent command socket, how
@@ -233,6 +237,39 @@ type Server struct {
 	// It runs on the accept path, so it must be quick and must not block.
 	AdmitConnection func(conn net.Conn) (release func(), err error)
 
+	// TraceCommand, if set, is called for each command the server dispatches,
+	// so the embedder can record it as a span: once the handshake has
+	// established the session (authenticated commands) or the command integer
+	// is read (raw commands), for each follow-on command on a kept-alive
+	// connection, and for a command the handshake refused. It is called
+	// whether or not the peer sent a trace context: most CEDAR peers are C++
+	// daemons that never do, and the embedder's sampler decides whether such a
+	// command gets a root span.
+	//
+	// ctx carries the peer's trace context (rpctrace.TraceContextFromContext)
+	// only when cmd.Trusted and the command is the one the handshake carried,
+	// not a follow-on. An untrusted context, and the connection's context on a
+	// follow-on command, are reported in cmd.Trace for the embedder to record
+	// as a span link, never as a parent.
+	//
+	// The context the hook returns becomes the handler's, so the handler's
+	// work nests under the hook's span. It may only ADD VALUES to ctx (as
+	// trace.ContextWithSpan does): one whose Done channel is not ctx's -- a
+	// deadline, a cancel, context.WithoutCancel -- is ignored and the handler
+	// gets ctx. Handlers treat their context's end as the connection closing
+	// and stop without replying, so a context the hook could end on its own
+	// would leave the peer waiting for an answer that never comes. A nil
+	// context is ctx.
+	//
+	// The returned function, if non-nil, is called once the command is done
+	// -- its handler returned, or it was refused -- with what it did. A
+	// handshake that fails before the command is known is not reported.
+	//
+	// Leaving it nil adds nothing to a connection, not even an allocation:
+	// the trace attribute is not even read. Called from connection goroutines
+	// concurrently; it must be safe for that and must not block.
+	TraceCommand func(ctx context.Context, cmd TracedCommand) (context.Context, func(TraceResult))
+
 	pending atomic.Int64
 
 	mu       sync.RWMutex
@@ -392,10 +429,10 @@ func (s *Server) sessionSatisfies(realCmd int, peerAddr string, neg *security.Se
 // security.ErrCommandNotFound.
 func (s *Server) commandRefusal(realCmd int, peerAddr string, neg *security.SecurityNegotiation) error {
 	if h, ok := s.lookup(realCmd); !ok || h.raw {
-		return fmt.Errorf("cedar/server: no authenticated handler for command %d (%s): %w", realCmd, commands.GetCommandName(realCmd), security.ErrCommandNotFound)
+		return refusal{fmt.Errorf("cedar/server: no authenticated handler for command %d (%s): %w", realCmd, commands.GetCommandName(realCmd), security.ErrCommandNotFound)}
 	}
 	if err := s.sessionSatisfies(realCmd, peerAddr, neg); err != nil {
-		return fmt.Errorf("cedar/server: command %d (%s) refused: %w", realCmd, commands.GetCommandName(realCmd), err)
+		return refusal{fmt.Errorf("cedar/server: command %d (%s) refused: %w", realCmd, commands.GetCommandName(realCmd), err)}
 	}
 	return nil
 }
@@ -728,11 +765,15 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 		auth.AuthorizeCommand = func(neg *security.SecurityNegotiation) error {
 			return s.commandRefusal(neg.ClientConfig.AuthorizedCommand(), peerAddr, neg)
 		}
+		auth.WantTraceContext = s.TraceCommand != nil
 		neg, err := auth.ServerHandshakeWithMessage(ctx, msg, cmd)
 		if err != nil {
 			_ = conn.Close()
 			var refused *security.CommandRefusedError
 			if errors.As(err, &refused) {
+				if s.TraceCommand != nil && refused.Negotiation != nil {
+					s.traceHandshakeRefusal(ctx, st, peerAddr, refused.Negotiation, refused.Err)
+				}
 				return refused.Err
 			}
 			return pc.failed(fmt.Errorf("cedar/server: handshake failed: %w", err))
@@ -751,8 +792,11 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 		if !neg.Authentication {
 			neg.User = ""
 		}
+		trusted := s.TraceCommand != nil && traceTrusted(neg)
 		if realCmd == commands.DC_AUTHENTICATE || realCmd == commands.DC_SEC_QUERY {
-			err := s.answerSessionCommand(ctx, st, peerAddr, neg)
+			hctx, tr := s.startTrace(ctx, st, TracedCommand{Command: realCmd, Peer: peerAddr, Negotiation: neg, Trace: neg.Trace, Trusted: trusted})
+			err := s.answerSessionCommand(hctx, st, peerAddr, neg)
+			tr.done(ctx, err, outcome{refused: isRefusal(err)})
 			_ = conn.Close()
 			return err
 		}
@@ -761,7 +805,11 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 		// session (HTCondor's persistent command socket: the peer sends a raw
 		// command integer over the still-encrypted stream, no re-handshake).
 		var followMsg *message.Message // nil for the first command (ad is a fresh message)
-		for {
+		for seq := 0; ; seq++ {
+			hctx, tr := s.startTrace(ctx, st, TracedCommand{
+				Command: realCmd, Peer: peerAddr, FollowOn: seq > 0, Sequence: seq,
+				Negotiation: neg, Trace: neg.Trace, Trusted: trusted,
+			})
 			// Enforce that the established session actually satisfies THIS command's
 			// security level before dispatching. A fresh handshake already checked
 			// its command, but a kept-alive or resumed session may carry weaker
@@ -771,6 +819,7 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 			// encryption. Without this, per-command negotiation could be bypassed by
 			// establishing a permissive session and then sending a privileged command.
 			if err := s.commandRefusal(realCmd, peerAddr, neg); err != nil {
+				tr.done(ctx, err, outcome{refused: true})
 				_ = conn.Close()
 				return err
 			}
@@ -781,11 +830,15 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 				Negotiation: neg,
 				Message:     followMsg,
 				RemoteAddr:  conn.RemoteAddr().String(),
+				trace:       tr,
 			}
-			if err := h.fn(ctx, c); err != nil {
-				if err == errKeepOpen {
-					return nil
-				}
+			err := h.fn(hctx, c)
+			if err == errKeepOpen {
+				c.trace.done(ctx, nil, outcome{keptOpen: true})
+				return nil
+			}
+			c.trace.done(ctx, err, outcome{keepAlive: err == nil && c.keepAlive})
+			if err != nil {
 				_ = conn.Close()
 				return err
 			}
@@ -814,12 +867,23 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 		_ = conn.Close()
 		return err
 	}
-	return s.run(ctx, h, &Conn{
+	peer := conn.RemoteAddr().String()
+	hctx, tr := s.startTrace(ctx, st, TracedCommand{Command: cmd, Peer: peer, Raw: true})
+	c := &Conn{
 		Stream:     st,
 		Command:    cmd,
 		Message:    msg,
-		RemoteAddr: conn.RemoteAddr().String(),
-	}, conn)
+		RemoteAddr: peer,
+		trace:      tr,
+	}
+	err = h.fn(hctx, c)
+	if err == errKeepOpen {
+		c.trace.done(ctx, nil, outcome{keptOpen: true})
+		return nil
+	}
+	c.trace.done(ctx, err, outcome{})
+	_ = conn.Close()
+	return err
 }
 
 // answerSessionCommand completes a DC_AUTHENTICATE or DC_SEC_QUERY handshake,
@@ -846,15 +910,6 @@ func (s *Server) answerSessionCommand(ctx context.Context, st *stream.Stream, pe
 		return fmt.Errorf("cedar/server: send DC_SEC_QUERY reply: %w", err)
 	}
 	return nil
-}
-
-func (s *Server) run(ctx context.Context, h registeredHandler, c *Conn, conn net.Conn) error {
-	err := h.fn(ctx, c)
-	if err == errKeepOpen {
-		return nil
-	}
-	_ = conn.Close()
-	return err
 }
 
 func (s *Server) lookup(command int) (registeredHandler, bool) {
