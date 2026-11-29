@@ -90,6 +90,11 @@ type DialOptions struct {
 	// that attempt. The target itself is never dialed: in standard mode it
 	// connects back to us, in streaming mode the broker relays.
 	DialControl func(network, address string, c syscall.RawConn) error
+
+	// Info, if set, is filled with how a successful Dial reached the target:
+	// the winning broker, the mode, and the time each phase took. It is left
+	// alone when Dial fails.
+	Info *DialInfo
 }
 
 // SharedPortEndpointConfig configures a requester's incoming reverse-connect
@@ -163,6 +168,7 @@ func Dial(ctx context.Context, contacts []addresses.CCBContact, opts DialOptions
 	type result struct {
 		conn net.Conn
 		err  error
+		info *DialInfo
 	}
 	results := make(chan result, len(order))
 	next := 0
@@ -173,9 +179,13 @@ func Dial(ctx context.Context, contacts []addresses.CCBContact, opts DialOptions
 		contact := order[next]
 		next++
 		inflight++
+		var info *DialInfo
+		if opts.Info != nil {
+			info = new(DialInfo)
+		}
 		go func() {
-			conn, err := dialOne(attemptCtx, contact, opts)
-			results <- result{conn: conn, err: err}
+			conn, err := dialOne(attemptCtx, contact, opts, info)
+			results <- result{conn: conn, err: err, info: info}
 		}()
 	}
 
@@ -201,6 +211,10 @@ func Dial(ctx context.Context, contacts []addresses.CCBContact, opts DialOptions
 		case res := <-results:
 			inflight--
 			if res.err == nil {
+				if opts.Info != nil && res.info != nil {
+					*opts.Info = *res.info
+					opts.Info.BrokersTried = next
+				}
 				return res.conn, nil // winner; deferred attemptCancel tears down the rest
 			}
 			errs = append(errs, res.err)
@@ -234,8 +248,16 @@ func resetTimer(t *time.Timer, d time.Duration) {
 // dialOne performs a single broker attempt with a fresh connect id. A contact
 // whose broker is itself CCB-routed (a nested, multi-hop tunnel contact, §4.4) is
 // resolved recursively, one streaming hop per '#'.
-func dialOne(ctx context.Context, contact addresses.CCBContact, opts DialOptions) (net.Conn, error) {
+//
+// info, if non-nil, is filled with how the attempt went.
+func dialOne(ctx context.Context, contact addresses.CCBContact, opts DialOptions, info *DialInfo) (net.Conn, error) {
+	if info != nil {
+		info.Broker = contact.BrokerAddr
+	}
 	if addresses.BrokerIsCCB(contact.BrokerAddr) {
+		if info != nil {
+			info.Mode = ModeNested
+		}
 		return resolveContact(ctx, contact.Raw, opts)
 	}
 	connectID, err := GenerateConnectID()
@@ -243,23 +265,27 @@ func dialOne(ctx context.Context, contact addresses.CCBContact, opts DialOptions
 		return nil, err
 	}
 	if opts.ProxyReturnAddr != "" {
-		return dialProxy(ctx, contact, connectID, opts)
+		return dialProxy(ctx, contact, connectID, opts, info)
 	}
-	return dialStandard(ctx, contact, connectID, opts)
+	return dialStandard(ctx, contact, connectID, opts, info)
 }
 
 // dialStandard performs the public-requester CCB flow: listen for the reverse
 // connection, ask the broker to have the target connect back, and accept it.
-func dialStandard(ctx context.Context, contact addresses.CCBContact, connectID string, opts DialOptions) (net.Conn, error) {
+func dialStandard(ctx context.Context, contact addresses.CCBContact, connectID string, opts DialOptions, info *DialInfo) (net.Conn, error) {
 	ln, myAddr, err := newReverseListener(opts)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = ln.Close() }()
 
+	start := time.Now()
 	brokerConn, brokerStream, _, err := dialBrokerAuth(ctx, contact.BrokerAddr, opts.Security, opts.DialControl)
 	if err != nil {
 		return nil, err
+	}
+	if info != nil {
+		info.Mode, info.BrokerDial = ModeStandard, time.Since(start)
 	}
 	// brokerConn is closed unless we hand it off; in standard mode we always
 	// close it (the data path is the accepted reverse connection).
@@ -274,6 +300,7 @@ func dialStandard(ctx context.Context, contact addresses.CCBContact, connectID s
 	if err := WriteControlAd(ctx, brokerStream, req); err != nil {
 		return nil, err
 	}
+	sent := time.Now()
 
 	type acceptResult struct {
 		conn net.Conn
@@ -301,6 +328,9 @@ func dialStandard(ctx context.Context, contact addresses.CCBContact, connectID s
 			if r.err != nil {
 				return nil, fmt.Errorf("%w: %w", ErrReverseConnect, r.err)
 			}
+			if info != nil {
+				info.AcceptWait = time.Since(sent)
+			}
 			return r.conn, nil
 		case err := <-replyCh:
 			if err != nil {
@@ -312,6 +342,9 @@ func dialStandard(ctx context.Context, contact addresses.CCBContact, connectID s
 			}
 			// Success reply; the reverse connection is on its way. Stop
 			// selecting on replyCh and keep waiting for acceptCh.
+			if info != nil {
+				info.BrokerReply = time.Since(sent)
+			}
 			replyCh = nil
 		case <-ctx.Done():
 			return nil, fmt.Errorf("%w: timed out reaching %s via broker %s: %w",
@@ -322,10 +355,14 @@ func dialStandard(ctx context.Context, contact addresses.CCBContact, connectID s
 
 // dialProxy performs the private-requester streaming flow: the broker proxies
 // the connection on the same socket the request was sent over.
-func dialProxy(ctx context.Context, contact addresses.CCBContact, connectID string, opts DialOptions) (net.Conn, error) {
+func dialProxy(ctx context.Context, contact addresses.CCBContact, connectID string, opts DialOptions, info *DialInfo) (net.Conn, error) {
+	start := time.Now()
 	brokerConn, brokerStream, neg, err := dialBrokerAuth(ctx, contact.BrokerAddr, opts.Security, opts.DialControl)
 	if err != nil {
 		return nil, err
+	}
+	if info != nil {
+		info.Mode, info.BrokerDial = ModeStreaming, time.Since(start)
 	}
 	handedOff := false
 	defer func() {
@@ -347,9 +384,13 @@ func dialProxy(ctx context.Context, contact addresses.CCBContact, connectID stri
 		return nil, fmt.Errorf("ccb: broker %s does not support streaming mode", contact.BrokerAddr)
 	}
 
+	sent := time.Now()
 	pipe, err := proxyRequestOnStream(ctx, brokerConn, brokerStream, contact.CCBID, "", connectID, opts.ProxyReturnAddr, requesterName(opts.TargetDesc))
 	if err != nil {
 		return nil, err
+	}
+	if info != nil {
+		info.BrokerReply = time.Since(sent)
 	}
 	handedOff = true
 	return pipe, nil

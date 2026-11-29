@@ -43,6 +43,7 @@ import (
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/htcondor/cedar/commands"
 	"github.com/htcondor/cedar/message"
+	"github.com/htcondor/cedar/rpctrace"
 	"github.com/htcondor/cedar/stream"
 )
 
@@ -523,6 +524,52 @@ type SecurityConfig struct {
 	// caller explicitly names the session to ride rather than relying on a
 	// command-to-session mapping. It is an error if the id is not in the cache.
 	SessionID string
+
+	// TraceContext, if set, makes the client send the caller's trace context
+	// with the command, as the TraceParent attribute of the ad that opens the
+	// command (both a full handshake's and a session resumption's), so the
+	// server can record its work as a child of the caller's span.
+	//
+	// It is called once per handshake with the handshake's context. The trace
+	// context it returns is sent only when it is valid and SAMPLED; otherwise
+	// the ad is exactly what it would be without this field. Sending only
+	// sampled contexts is enforced here rather than left to the function, so
+	// an unsampled command costs no bytes and no allocation whatever it does.
+	// rpctrace.TraceContextFromContext forwards the context a cedar server
+	// put on its handler's ctx.
+	//
+	// Client-side; a server ignores it. It has no part in the session cache's
+	// keys or in deciding whether a cached session may be resumed. It must not
+	// block.
+	TraceContext func(context.Context) (rpctrace.TraceContext, bool)
+}
+
+// traceAttr is the client security ad attribute carrying the caller's W3C
+// traceparent. A C++ HTCondor peer ignores it (protocol/RPC_TRACING.md).
+const traceAttr = "TraceParent"
+
+// outgoingTrace is the trace context to send with this handshake, if any: the
+// one SecurityConfig.TraceContext returns, when it is valid and sampled.
+func (c *SecurityConfig) outgoingTrace(ctx context.Context) (rpctrace.TraceContext, bool) {
+	if c.TraceContext == nil {
+		return rpctrace.TraceContext{}, false
+	}
+	t, ok := c.TraceContext(ctx)
+	if !ok || !t.IsValid() || !t.Sampled() {
+		return rpctrace.TraceContext{}, false
+	}
+	return t, true
+}
+
+// incomingTrace is the trace context a client security ad carries, if it
+// carries a well-formed one.
+func incomingTrace(ad *classad.ClassAd) rpctrace.TraceContext {
+	v, ok := ad.EvaluateAttrString(traceAttr)
+	if !ok {
+		return rpctrace.TraceContext{}
+	}
+	t, _ := rpctrace.ParseTraceParent(v)
+	return t
 }
 
 // AuthorizedCommand returns the command a handshake for Command is authorized
@@ -574,6 +621,22 @@ type SecurityNegotiation struct {
 	// means the session has no bounding set; a non-nil set that names no level
 	// permits only ALLOW commands. See AuthorizationLimitsPermit.
 	AuthorizationLimits []string
+
+	// Trace is the trace context that rode with the handshake. On a client it
+	// is the one sent (see SecurityConfig.TraceContext); on a server, the one
+	// the peer sent, read only when the server asked for it
+	// (Authenticator.WantTraceContext). The zero value, which is not
+	// IsValid, means none. A server must not take a peer's trace context as
+	// its parent without deciding to trust it; see protocol/RPC_TRACING.md.
+	Trace rpctrace.TraceContext
+
+	// HandshakeStart and HandshakeDuration are when the handshake began and
+	// how long it took: from sending (client) or reading (server) the ad that
+	// opens the command to the end of the handshake, whether the session was
+	// negotiated or resumed. On a server they do not include reading the
+	// leading command integer.
+	HandshakeStart    time.Time
+	HandshakeDuration time.Duration
 }
 
 // GetSharedSecret returns the shared secret (read-only access)
@@ -613,6 +676,11 @@ type Authenticator struct {
 	// caller authorizes its command after the handshake, as DaemonCore does.
 	// Server-side only.
 	AuthorizeCommand func(negotiation *SecurityNegotiation) error
+
+	// WantTraceContext makes the server read the trace context the peer sent
+	// with the command into SecurityNegotiation.Trace. Left false, the
+	// attribute is never looked at. Server-side only.
+	WantTraceContext bool
 }
 
 // WasSessionResumed returns true if the session was resumed from cache
@@ -700,6 +768,15 @@ func (sm *SecurityManager) ServerHandshake(ctx context.Context, s *stream.Stream
 // ClientHandshake performs the client-side security handshake
 // This sends a single message with DC_AUTHENTICATE command followed by client security ClassAd
 func (a *Authenticator) ClientHandshake(ctx context.Context) (*SecurityNegotiation, error) {
+	start := time.Now()
+	neg, err := a.clientHandshake(ctx)
+	if neg != nil {
+		neg.HandshakeStart, neg.HandshakeDuration = start, time.Since(start)
+	}
+	return neg, err
+}
+
+func (a *Authenticator) clientHandshake(ctx context.Context) (*SecurityNegotiation, error) {
 	// Determine which session cache to use - prefer context-provided cache
 	cache := a.config.SessionCache
 	if cache == nil {
@@ -771,6 +848,10 @@ func (a *Authenticator) performFullAuthentication(ctx context.Context, cache *Se
 
 	// Then put the client security ClassAd
 	clientAd := a.createClientSecurityAd()
+	trace, traced := a.config.outgoingTrace(ctx)
+	if traced {
+		_ = clientAd.Set(traceAttr, trace.TraceParent())
+	}
 	if err := msg.PutClassAd(ctx, clientAd); err != nil {
 		return nil, fmt.Errorf("failed to serialize client security ad: %w", err)
 	} // Finish and send the complete message
@@ -809,6 +890,7 @@ func (a *Authenticator) performFullAuthentication(ctx context.Context, cache *Se
 		ClientConfig: a.config,
 		ServerConfig: a.parseServerSecurityAd(serverAd),
 		IsClient:     true,
+		Trace:        trace,
 	}
 
 	slog.Info("🔐 CLIENT: Negotiating security parameters...", "destination", "cedar")
@@ -1176,6 +1258,15 @@ func (a *Authenticator) ServerHandshake(ctx context.Context) (*SecurityNegotiati
 // message MUST be the one the command int was read from, so the client
 // security ClassAd is read from the same message.
 func (a *Authenticator) ServerHandshakeWithMessage(ctx context.Context, msg *message.Message, command int) (*SecurityNegotiation, error) {
+	start := time.Now()
+	neg, err := a.serverHandshake(ctx, msg, command)
+	if neg != nil {
+		neg.HandshakeStart, neg.HandshakeDuration = start, time.Since(start)
+	}
+	return neg, err
+}
+
+func (a *Authenticator) serverHandshake(ctx context.Context, msg *message.Message, command int) (*SecurityNegotiation, error) {
 	if command != commands.DC_AUTHENTICATE {
 		return nil, fmt.Errorf("expected DC_AUTHENTICATE command (%d), got %d", commands.DC_AUTHENTICATE, command)
 	}
@@ -1187,11 +1278,20 @@ func (a *Authenticator) ServerHandshakeWithMessage(ctx context.Context, msg *mes
 		return nil, fmt.Errorf("failed to parse client security ad: %w", err)
 	}
 
+	var trace rpctrace.TraceContext
+	if a.WantTraceContext {
+		trace = incomingTrace(clientAd)
+	}
+
 	// Check if this is a session resumption request
 	if useSession, ok := clientAd.EvaluateAttrString("UseSession"); ok && useSession == "YES" {
 		if sid, ok := clientAd.EvaluateAttrString("Sid"); ok {
 			slog.Info(fmt.Sprintf("🔐 SERVER: Received session resumption request for %s", redactSessionID(sid)), "destination", "cedar")
-			return a.handleSessionResumption(ctx, sid, clientAd, command)
+			neg, err := a.handleSessionResumption(ctx, sid, clientAd, command)
+			if neg != nil {
+				neg.Trace = trace
+			}
+			return neg, err
 		}
 	}
 
@@ -1230,6 +1330,7 @@ func (a *Authenticator) ServerHandshakeWithMessage(ctx context.Context, msg *mes
 		// cannot back (no readable configured cert). See serverOfferedAuthMethods.
 		ServerConfig: a.serverNegotiationConfig(),
 		IsClient:     false,
+		Trace:        trace,
 	}
 
 	// Negotiate security settings
@@ -2045,6 +2146,10 @@ func (a *Authenticator) resumeSession(ctx context.Context, entry *SessionEntry, 
 	_ = resumeAd.Set("Nonce", nonce)
 	_ = resumeAd.Set("ResumeResponse", true) // Request response for modern protocol
 	_ = resumeAd.Set("RemoteVersion", a.config.advertisedVersion())
+	trace, traced := a.config.outgoingTrace(ctx)
+	if traced {
+		_ = resumeAd.Set(traceAttr, trace.TraceParent())
+	}
 
 	// Name the cipher this connection is keyed with, spelled as HTCondor
 	// spells it, as SecManStartCommand::sendAuthInfo_inner does. A C++ server
@@ -2106,6 +2211,7 @@ func (a *Authenticator) resumeSession(ctx context.Context, entry *SessionEntry, 
 		ServerConfig: &SecurityConfig{}, // Initialize to avoid nil pointer dereference
 		IsClient:     true,
 		SessionId:    entry.ID(),
+		Trace:        trace,
 	}
 
 	// Restore session information from cached entry and mark as resumed

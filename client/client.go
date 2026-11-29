@@ -15,6 +15,7 @@ import (
 	"github.com/htcondor/cedar/addresses"
 	"github.com/htcondor/cedar/ccb"
 	"github.com/htcondor/cedar/client/sharedport"
+	"github.com/htcondor/cedar/rpctrace"
 	"github.com/htcondor/cedar/security"
 	"github.com/htcondor/cedar/stream"
 )
@@ -25,6 +26,8 @@ type HTCondorClient struct {
 	config           *ClientConfig
 	sharedPortClient *sharedport.SharedPortClient
 	negotiation      *security.SecurityNegotiation // Security negotiation outcome (nil if no authentication performed)
+	dial             DialInfo                      // how Connect reached the daemon
+	traceFinish      func(TraceResult)             // ClientConfig.TraceCommand's completion, reported by Close
 }
 
 // ClientConfig holds configuration for HTCondor client connections
@@ -98,6 +101,23 @@ type ClientConfig struct {
 	// For a CCB address the hook sees only the broker connections: the target
 	// is never dialed by this client (it connects back, or the broker relays).
 	DialControl func(network, address string, c syscall.RawConn) error
+
+	// TraceCommand, if set, is called by ConnectAndAuthenticateWithConfig
+	// before it connects, so the embedder can record the command as a span.
+	// The context it returns is the one the dial and the handshake run under:
+	// return the caller's ctx with the new span on it, and set
+	// Security.TraceContext to read the span back, and the server's span for
+	// the command becomes its child.
+	//
+	// The returned function, if non-nil, is called exactly once with what the
+	// command did (see TraceResult): by ConnectAndAuthenticateWithConfig
+	// when it fails, otherwise by the first Close, so that it covers the whole
+	// exchange and counts its bytes. A client that is never closed never
+	// reports.
+	//
+	// Leaving it nil adds nothing to a connection, not even an allocation.
+	// Connect alone does not call it. It must not block.
+	TraceCommand func(ctx context.Context, cmd TracedCommand) (context.Context, func(TraceResult))
 }
 
 // keepAliveConfig returns the effective keepalive settings for this client,
@@ -147,10 +167,13 @@ func (c *HTCondorClient) Connect(ctx context.Context) error {
 	if c.config.Address == "" {
 		return fmt.Errorf("no address specified in client configuration")
 	}
+	start := time.Now()
+	defer func() { c.dial.Duration = time.Since(start) }()
 
 	// Parse the address to determine its routing (CCB, shared port, direct).
 	sinful, perr := addresses.ParseSinful(c.config.Address)
 	if perr == nil && sinful.IsCCB() {
+		c.dial.Route, c.dial.Address = RouteCCB, c.config.Address
 		conn, err := ccb.Dial(ctx, sinful.CCBContacts, ccb.DialOptions{
 			Security:         c.config.Security,
 			ProxyReturnAddr:  c.config.CCBReturnAddr,
@@ -159,6 +182,7 @@ func (c *HTCondorClient) Connect(ctx context.Context) error {
 			TargetDesc:       c.config.Address,
 			Timeout:          c.config.Timeout,
 			DialControl:      c.config.DialControl,
+			Info:             &c.dial.CCB,
 		})
 		if err != nil {
 			return fmt.Errorf("failed to reach %s via CCB: %w", c.config.Address, err)
@@ -175,7 +199,9 @@ func (c *HTCondorClient) Connect(ctx context.Context) error {
 	addrInfo := addresses.ParseHTCondorAddress(c.config.Address)
 
 	var err error
+	c.dial.Address = addrInfo.ServerAddr
 	if addrInfo.IsSharedPort {
+		c.dial.Route, c.dial.SharedPortID = RouteSharedPort, addrInfo.SharedPortID
 		// Use shared port connection
 		c.sharedPortClient.DialControl = c.config.DialControl
 		c.stream, err = c.sharedPortClient.ConnectViaSharedPort(
@@ -185,6 +211,7 @@ func (c *HTCondorClient) Connect(ctx context.Context) error {
 			c.config.Timeout,
 		)
 	} else {
+		c.dial.Route = RouteDirect
 		// Use direct TCP connection with context-aware dialing.
 		// FallbackDelay tunes Go's built-in IPv6/IPv4 happy-eyeballs:
 		// a hostname with both AAAA and A records races the v6 dial
@@ -262,14 +289,55 @@ func ConnectAndAuthenticate(ctx context.Context, address string, securityConfig 
 
 // ConnectAndAuthenticateWithConfig is like ConnectAndAuthenticate but accepts a full ClientConfig
 func ConnectAndAuthenticateWithConfig(ctx context.Context, config *ClientConfig) (*HTCondorClient, error) {
+	if config.TraceCommand == nil {
+		client, _, err := connectAndAuthenticate(ctx, config)
+		return client, err
+	}
+	cmd := TracedCommand{Command: security.NoCommand, Address: config.Address}
+	if config.Security != nil {
+		cmd.Command = config.Security.Command
+	}
+	tctx, finish := config.TraceCommand(ctx, cmd)
+	if tctx == nil {
+		tctx = ctx
+	}
+	client, last, err := connectAndAuthenticate(tctx, config)
+	if finish == nil {
+		return client, err
+	}
+	if err != nil {
+		// last is the client of the final attempt, whose connection is closed.
+		dialed := last != nil && last.stream != nil
+		var res TraceResult
+		if last != nil {
+			res = last.result(classifyClientError(tctx, err, dialed), err)
+		} else {
+			res = TraceResult{Class: classifyClientError(tctx, err, dialed), Err: err}
+		}
+		finish(res)
+		return nil, err
+	}
+	client.traceFinish = finish
+	return client, nil
+}
+
+// connectAndAuthenticate is ConnectAndAuthenticateWithConfig untraced. On
+// failure it also returns the client of the last attempt, closed, so a trace
+// can report how far it got.
+func connectAndAuthenticate(ctx context.Context, config *ClientConfig) (*HTCondorClient, *HTCondorClient, error) {
 	const maxRetries = 2 // Initial attempt + 1 retry on session resumption failure
 
 	var lastErr error
+	var last *HTCondorClient
 	for attempt := 0; attempt < maxRetries; attempt++ {
 		client := NewClient(config)
+		client.dial.Attempts = attempt + 1
+		last = client
 
 		// Establish connection
 		if err := client.Connect(ctx); err != nil {
+			// A connection that was never made leaves no stream to report.
+			client.stream = nil
 			lastErr = fmt.Errorf("failed to connect to %s: %w", config.Address, err)
 			continue
 		}
@@ -300,7 +368,7 @@ func ConnectAndAuthenticateWithConfig(ctx context.Context, config *ClientConfig)
 				// handshake on a shared-port endpoint, which is otherwise an
 				// opaque "connection reset by peer" that hides the fact that
 				// shared_port had no daemon behind the socket name.
-				return nil, annotateSharedPortReset(config.Address, client.stream.ReceivedFrame(), err)
+				return nil, client, annotateSharedPortReset(config.Address, client.stream.ReceivedFrame(), err)
 			}
 
 			// Store negotiation information in the client
@@ -308,10 +376,10 @@ func ConnectAndAuthenticateWithConfig(ctx context.Context, config *ClientConfig)
 		}
 
 		// Success!
-		return client, nil
+		return client, nil, nil
 	}
 
-	return nil, fmt.Errorf("failed to connect and authenticate after %d attempts: %w", maxRetries, lastErr)
+	return nil, last, fmt.Errorf("failed to connect and authenticate after %d attempts: %w", maxRetries, lastErr)
 }
 
 // IsConnected returns true if the client is connected to a daemon
@@ -346,10 +414,16 @@ func (c *HTCondorClient) SessionAttr(name string) (string, bool) {
 	return v, ok
 }
 
-// Close closes the client connection
+// Close closes the client connection. For a client whose command is traced
+// (ClientConfig.TraceCommand), the first Close reports it.
 func (c *HTCondorClient) Close() error {
+	var err error
 	if c.stream != nil {
-		return c.stream.Close()
+		err = c.stream.Close()
 	}
-	return nil
+	if finish := c.traceFinish; finish != nil {
+		c.traceFinish = nil
+		finish(c.result(rpctrace.ErrorNone, nil))
+	}
+	return err
 }

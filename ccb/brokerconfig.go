@@ -92,6 +92,7 @@ var brokerFieldDispositions = map[string]brokerDisposition{
 	"SessionLease":                 dispositionCarried,
 	"SecurityTag":                  dispositionCarried, // same credential as the target leg, so the same cache partition is right; PeerName separates the entries
 	"SessionCache":                 dispositionCarried, // the same process cache serves both legs
+	"TraceContext":                 dispositionCarried, // the broker leg is part of the caller's command, so it rides the caller's trace
 }
 
 // brokerConfig derives the security config for a leg to brokerAddr carrying
