@@ -139,7 +139,7 @@ func runTracedCommand(t *testing.T, addr string, auth security.SecurityLevel, ca
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	results := make(chan TraceResultClient, 1)
+	results := make(chan TraceResultClient, 2) // room for a wrong second report, so it fails rather than blocks
 	cfg := &client.ClientConfig{
 		Address: addr,
 		Security: &security.SecurityConfig{

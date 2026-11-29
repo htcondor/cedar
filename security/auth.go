@@ -1864,7 +1864,7 @@ func (a *Authenticator) createPostAuthAd(negotiation *SecurityNegotiation, tried
 				returnCode = "CMD_NOT_FOUND"
 			}
 			_ = ad.Set("ReturnCode", returnCode)
-			return ad, &CommandRefusedError{ReturnCode: returnCode, Command: sessionCommand, Err: err}
+			return ad, &CommandRefusedError{ReturnCode: returnCode, Command: sessionCommand, Err: err, Negotiation: negotiation}
 		}
 	}
 	_ = ad.Set("ReturnCode", "AUTHORIZED")

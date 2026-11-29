@@ -762,13 +762,8 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 		// its session is not cached, as in DaemonCore. For DC_AUTHENTICATE and
 		// DC_SEC_QUERY that is the command the peer named as AuthCommand.
 		peerAddr := conn.RemoteAddr().String()
-		var refusedNeg *security.SecurityNegotiation // the session a refused command arrived on, for its trace
 		auth.AuthorizeCommand = func(neg *security.SecurityNegotiation) error {
-			err := s.commandRefusal(neg.ClientConfig.AuthorizedCommand(), peerAddr, neg)
-			if err != nil {
-				refusedNeg = neg
-			}
-			return err
+			return s.commandRefusal(neg.ClientConfig.AuthorizedCommand(), peerAddr, neg)
 		}
 		auth.WantTraceContext = s.TraceCommand != nil
 		neg, err := auth.ServerHandshakeWithMessage(ctx, msg, cmd)
@@ -776,8 +771,8 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 			_ = conn.Close()
 			var refused *security.CommandRefusedError
 			if errors.As(err, &refused) {
-				if s.TraceCommand != nil && refusedNeg != nil {
-					s.traceHandshakeRefusal(ctx, st, peerAddr, refusedNeg, refused.Err)
+				if s.TraceCommand != nil && refused.Negotiation != nil {
+					s.traceHandshakeRefusal(ctx, st, peerAddr, refused.Negotiation, refused.Err)
 				}
 				return refused.Err
 			}
