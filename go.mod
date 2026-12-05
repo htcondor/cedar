@@ -2,13 +2,13 @@ module github.com/htcondor/cedar
 
 go 1.26.0
 
-require github.com/PelicanPlatform/classad v0.44.1
+require github.com/PelicanPlatform/classad v0.47.2
 
 require golang.org/x/crypto v0.59.0
 
 require github.com/pkg/errors v0.9.1
 
-require github.com/golang-jwt/jwt/v5 v5.3.1
+require github.com/golang-jwt/jwt/v5 v5.4.0
 
 require github.com/jcmturner/goidentity/v6 v6.0.1 // indirect
 
