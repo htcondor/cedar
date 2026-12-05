@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/PelicanPlatform/classad/classad"
+	"github.com/htcondor/cedar/audit"
 )
 
 // MintInheritableSession mints a standalone, non-negotiated security session for a child
@@ -100,6 +101,7 @@ func MintInheritableSessionWithLimits(peerAddr string, authorizationLimits []str
 
 	cache := GetSessionCache()
 	cache.Store(entry)
+	cache.reportImported(audit.ReasonMinted, entry)
 	// Map the command(s) to this session on the peer address so a server-side command_map
 	// lookup can also resume it (the child resumes by explicit SessionID, but this makes the
 	// mapping symmetric with an inherited family session).

@@ -673,7 +673,7 @@ func (ssl *SSLAuthenticator) exchangeSciToken(ctx context.Context, negotiation *
 		cfg = ssl.authenticator.config
 	}
 	var user string
-	var limits []string
+	var claims *SciTokenClaims
 	op := func() error {
 		var size [4]byte
 		if _, err := io.ReadFull(ssl.tlsConn, size[:]); err != nil {
@@ -687,11 +687,11 @@ func (ssl *SSLAuthenticator) exchangeSciToken(ctx context.Context, negotiation *
 		if _, err := io.ReadFull(ssl.tlsConn, token); err != nil {
 			return err
 		}
-		u, l, err := verifyPeerSciToken(ctx, cfg, string(token))
+		u, c, err := verifyPeerSciTokenClaims(ctx, cfg, string(token))
 		if err != nil {
 			return fmt.Errorf("SciToken verification failed: %w", err)
 		}
-		user, limits = u, l
+		user, claims = u, c
 		return nil
 	}
 	if err := ssl.runPhase(ctx, "SciToken exchange", false, false, op); err != nil {
@@ -699,6 +699,7 @@ func (ssl *SSLAuthenticator) exchangeSciToken(ctx context.Context, negotiation *
 	}
 	// The token's condor scopes bound the session (server_verify_scitoken,
 	// condor_auth_ssl.cpp).
-	negotiation.AuthorizationLimits = limits
+	negotiation.AuthorizationLimits = claims.AuthorizationLimits
+	negotiation.Credential = sciTokenCredential(claims)
 	return user, nil
 }

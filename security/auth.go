@@ -41,6 +41,7 @@ import (
 	"golang.org/x/crypto/hkdf"
 
 	"github.com/PelicanPlatform/classad/classad"
+	"github.com/htcondor/cedar/audit"
 	"github.com/htcondor/cedar/commands"
 	"github.com/htcondor/cedar/message"
 	"github.com/htcondor/cedar/rpctrace"
@@ -542,6 +543,14 @@ type SecurityConfig struct {
 	// keys or in deciding whether a cached session may be resumed. It must not
 	// block.
 	TraceContext func(context.Context) (rpctrace.TraceContext, bool)
+
+	// Audit, if set, receives the server side's security events: a failed
+	// handshake, each authentication attempt, and a session created, resumed
+	// or refused resumption. See package audit for the hook's contract. A
+	// command refused by AuthorizeCommand is not reported here: the caller
+	// that refused it reports it (server.Server does, as audit.AuthzDenied).
+	// Server-side; a client ignores it.
+	Audit audit.Hook
 }
 
 // traceAttr is the client security ad attribute carrying the caller's W3C
@@ -637,6 +646,17 @@ type SecurityNegotiation struct {
 	// leading command integer.
 	HandshakeStart    time.Time
 	HandshakeDuration time.Duration
+
+	// AuthenticatedUser is, on a server, the identity the authentication
+	// method produced before PostAuthPolicy mapped it into User. Empty for a
+	// peer that did not authenticate and for a resumed session.
+	AuthenticatedUser string
+
+	// Credential is, on a server, what the peer's identity rests on, as the
+	// authentication method verified it: a token's issuer, subject, key id,
+	// id and scopes, or a certificate's subject and issuer. nil when the
+	// method verified no such credential, and for a resumed session.
+	Credential *audit.Credential
 }
 
 // GetSharedSecret returns the shared secret (read-only access)
@@ -681,6 +701,18 @@ type Authenticator struct {
 	// with the command into SecurityNegotiation.Trace. Left false, the
 	// attribute is never looked at. Server-side only.
 	WantTraceContext bool
+
+	// Audit state for the server handshake in progress (see audit.go). The
+	// hook is captured when the handshake starts, so a per-command config
+	// swapped in partway (ServerConfigForCommand) does not drop it.
+	auditHook     audit.Hook
+	auditStage    audit.Stage
+	auditCommand  int           // the command the peer asked for, once known
+	auditCmdKnown bool          // whether auditCommand is set
+	resumedFrom   string        // address a resumed session was created with
+	sessionExpiry time.Time     // a created session's expiry
+	sessionLease  time.Duration // and lease
+	validCommands int           // how many commands a created session may run
 }
 
 // WasSessionResumed returns true if the session was resumed from cache
@@ -1061,7 +1093,7 @@ func (a *Authenticator) handleSessionResumption(ctx context.Context, sessionID s
 		if err := rejectSession(); err != nil {
 			return nil, err
 		}
-		return nil, fmt.Errorf("session %s not found", redactSessionID(sessionID))
+		return nil, withReason(audit.ReasonSessionNotFound, fmt.Errorf("session %s not found", redactSessionID(sessionID)))
 	}
 
 	// The client names the cipher it keyed this connection with. In HTCondor
@@ -1080,7 +1112,7 @@ func (a *Authenticator) handleSessionResumption(ctx context.Context, sessionID s
 		if err := rejectSession(); err != nil {
 			return nil, err
 		}
-		return nil, fmt.Errorf("session %s resumed with unsupported crypto method %s", redactSessionID(sessionID), clientCrypto)
+		return nil, withReason(audit.ReasonUnsupportedCrypto, fmt.Errorf("session %s resumed with unsupported crypto method %s", redactSessionID(sessionID), clientCrypto))
 	}
 
 	// Resuming proves possession of the session key: the AES-GCM AAD binds the
@@ -1100,12 +1132,13 @@ func (a *Authenticator) handleSessionResumption(ctx context.Context, sessionID s
 				if err := rejectSession(); err != nil {
 					return nil, err
 				}
-				return nil, fmt.Errorf("session %s has no session key; refusing to resume an authenticated session unproven", redactSessionID(sessionID))
+				return nil, withReason(audit.ReasonSessionKeyMissing, fmt.Errorf("session %s has no session key; refusing to resume an authenticated session unproven", redactSessionID(sessionID)))
 			}
 		}
 	}
 
 	slog.Info(fmt.Sprintf("🔐 SERVER: Found session %s, resuming...", redactSessionID(sessionID)), "destination", "cedar")
+	a.resumedFrom = entry.Addr()
 
 	// Renew the session lease
 	entry.RenewLease()
@@ -1127,6 +1160,7 @@ func (a *Authenticator) handleSessionResumption(ctx context.Context, sessionID s
 		authCommand = int(c)
 	}
 	clientConfig := &SecurityConfig{Command: resumedCommand, AuthCommand: authCommand}
+	a.auditCommand, a.auditCmdKnown = clientConfig.AuthorizedCommand(), true
 	// The resume request carries the client's version, which HTCondor takes
 	// as the peer's (DaemonCommandProtocol::ReadCommand).
 	if rv, ok := clientAd.EvaluateAttrString("RemoteVersion"); ok {
@@ -1259,16 +1293,19 @@ func (a *Authenticator) ServerHandshake(ctx context.Context) (*SecurityNegotiati
 // security ClassAd is read from the same message.
 func (a *Authenticator) ServerHandshakeWithMessage(ctx context.Context, msg *message.Message, command int) (*SecurityNegotiation, error) {
 	start := time.Now()
+	a.auditHook = a.config.Audit
+	a.auditStage = audit.StageRequest
 	neg, err := a.serverHandshake(ctx, msg, command)
 	if neg != nil {
 		neg.HandshakeStart, neg.HandshakeDuration = start, time.Since(start)
 	}
+	a.auditHandshake(ctx, neg, err)
 	return neg, err
 }
 
 func (a *Authenticator) serverHandshake(ctx context.Context, msg *message.Message, command int) (*SecurityNegotiation, error) {
 	if command != commands.DC_AUTHENTICATE {
-		return nil, fmt.Errorf("expected DC_AUTHENTICATE command (%d), got %d", commands.DC_AUTHENTICATE, command)
+		return nil, withReason(audit.ReasonProtocol, fmt.Errorf("expected DC_AUTHENTICATE command (%d), got %d", commands.DC_AUTHENTICATE, command))
 	}
 
 	// Then get the client security ClassAd
@@ -1287,6 +1324,7 @@ func (a *Authenticator) serverHandshake(ctx context.Context, msg *message.Messag
 	if useSession, ok := clientAd.EvaluateAttrString("UseSession"); ok && useSession == "YES" {
 		if sid, ok := clientAd.EvaluateAttrString("Sid"); ok {
 			slog.Info(fmt.Sprintf("🔐 SERVER: Received session resumption request for %s", redactSessionID(sid)), "destination", "cedar")
+			a.auditStage = audit.StageResume
 			neg, err := a.handleSessionResumption(ctx, sid, clientAd, command)
 			if neg != nil {
 				neg.Trace = trace
@@ -1298,6 +1336,7 @@ func (a *Authenticator) serverHandshake(ctx context.Context, msg *message.Messag
 	// Regular authentication flow (no session resumption)
 	// Process client configuration and create negotiation
 	clientConfig := a.parseClientSecurityAd(clientAd)
+	a.auditCommand, a.auditCmdKnown = clientConfig.AuthorizedCommand(), true
 
 	// Now that the client's requested command is known, let the server swap in a
 	// per-command security policy (e.g. serve a QUERY at READ but an UPDATE at
@@ -1334,6 +1373,7 @@ func (a *Authenticator) serverHandshake(ctx context.Context, msg *message.Messag
 	}
 
 	// Negotiate security settings
+	a.auditStage = audit.StageNegotiate
 	if err := a.negotiateSecurity(negotiation); err != nil {
 		// Graceful failure: send a response ClassAd describing the failed
 		// reconciliation before returning (the caller then closes the socket).
@@ -1361,6 +1401,7 @@ func (a *Authenticator) serverHandshake(ctx context.Context, msg *message.Messag
 	// Handle authentication phase FIRST (without encryption). Whether it is
 	// attempted at all is reported to the peer as TriedAuthentication.
 	triedAuthentication := negotiation.Authentication
+	a.auditStage = audit.StageAuthenticate
 	if err := a.handleServerAuthentication(ctx, negotiation); err != nil {
 		return nil, fmt.Errorf("server authentication phase failed: %w", err)
 	}
@@ -1380,6 +1421,7 @@ func (a *Authenticator) serverHandshake(ctx context.Context, msg *message.Messag
 	}
 
 	// NOW set up stream encryption AFTER authentication is complete
+	a.auditStage = audit.StageKeyExchange
 	if err := a.setupStreamEncryption(negotiation); err != nil {
 		return nil, fmt.Errorf("failed to setup stream encryption: %w", err)
 	}
@@ -1388,6 +1430,7 @@ func (a *Authenticator) serverHandshake(ctx context.Context, msg *message.Messag
 	}
 
 	// Send post-authentication session info using Message API
+	a.auditStage = audit.StagePostAuth
 	postAuthAd, refusal := a.createPostAuthAd(negotiation, triedAuthentication)
 	postAuthMsg := message.NewMessageForStream(a.stream)
 	if err := postAuthMsg.PutClassAd(ctx, postAuthAd); err != nil {
@@ -1811,6 +1854,9 @@ func (a *Authenticator) createPostAuthAd(negotiation *SecurityNegotiation, tried
 		sessionCommand = negotiation.ClientConfig.AuthorizedCommand()
 	}
 	validCommands := fmt.Sprintf("%d", sessionCommand)
+	if negotiation.Authentication {
+		negotiation.AuthenticatedUser = negotiation.User
+	}
 	if a.config != nil && a.config.PostAuthPolicy != nil {
 		peerAddr := a.config.PeerName
 		if a.stream != nil {
@@ -1840,6 +1886,7 @@ func (a *Authenticator) createPostAuthAd(negotiation *SecurityNegotiation, tried
 	}
 	_ = ad.Set("User", user)
 	_ = ad.Set("ValidCommands", validCommands)
+	a.validCommands = strings.Count(validCommands, ",") + 1
 
 	// Session duration and lease (in seconds)
 	sessionDuration := 3600 // 1 hour default
@@ -1954,6 +2001,7 @@ func (a *Authenticator) storeSession(negotiation *SecurityNegotiation, sessionID
 	// Calculate expiration time
 	expiration := time.Now().Add(time.Duration(durationSecs) * time.Second)
 	lease := time.Duration(leaseSecs) * time.Second
+	a.sessionExpiry, a.sessionLease = expiration, lease
 
 	// Get client address from stream (server sees the client's address)
 	clientAddr := a.config.PeerName
@@ -2319,10 +2367,10 @@ func (a *Authenticator) negotiateSecurity(negotiation *SecurityNegotiation) erro
 	// demand on the negotiation so a graceful-failure response advertises it.
 	if serverAuth == SecurityRequired && clientAuth == SecurityNever {
 		negotiation.Authentication = true
-		return fmt.Errorf("authentication incompatibility: server requires authentication but client has it set to never")
+		return withReason(audit.ReasonAuthPolicyMismatch, fmt.Errorf("authentication incompatibility: server requires authentication but client has it set to never"))
 	}
 	if serverAuth == SecurityNever && clientAuth == SecurityRequired {
-		return fmt.Errorf("authentication incompatibility: client requires authentication but server has it set to never")
+		return withReason(audit.ReasonAuthPolicyMismatch, fmt.Errorf("authentication incompatibility: client requires authentication but server has it set to never"))
 	}
 
 	// Determine if authentication should be performed based on combined settings
@@ -2372,16 +2420,16 @@ func (a *Authenticator) negotiateSecurity(negotiation *SecurityNegotiation) erro
 		if encryption == featureFail {
 			if ownSecurityLevel(serverEncryption) == SecurityRequired {
 				negotiation.Encryption = true
-				return fmt.Errorf("encryption incompatibility: server requires encryption but client has it set to %s", peerSecurityLevel(clientEncryption))
+				return withReason(audit.ReasonEncryptionPolicyMismatch, fmt.Errorf("encryption incompatibility: server requires encryption but client has it set to %s", peerSecurityLevel(clientEncryption)))
 			}
-			return fmt.Errorf("encryption incompatibility: client requires encryption but server has it set to never")
+			return withReason(audit.ReasonEncryptionPolicyMismatch, fmt.Errorf("encryption incompatibility: client requires encryption but server has it set to never"))
 		}
 		if integrity == featureFail {
 			if ownSecurityLevel(negotiation.ServerConfig.Integrity) == SecurityRequired {
 				negotiation.Integrity = true
-				return fmt.Errorf("integrity incompatibility: server requires integrity but client has it set to %s", peerSecurityLevel(negotiation.ClientConfig.Integrity))
+				return withReason(audit.ReasonEncryptionPolicyMismatch, fmt.Errorf("integrity incompatibility: server requires integrity but client has it set to %s", peerSecurityLevel(negotiation.ClientConfig.Integrity)))
 			}
-			return fmt.Errorf("integrity incompatibility: client requires integrity but server has it set to never")
+			return withReason(audit.ReasonEncryptionPolicyMismatch, fmt.Errorf("integrity incompatibility: client requires integrity but server has it set to never"))
 		}
 		shouldEncrypt = encryption == featureYes
 		shouldIntegrity = integrity == featureYes
@@ -2409,14 +2457,14 @@ func (a *Authenticator) negotiateSecurity(negotiation *SecurityNegotiation) erro
 
 	// If encryption or integrity is required but no compatible method was found, return error
 	if (shouldEncrypt || shouldIntegrity) && negotiation.NegotiatedCrypto == "" {
-		return fmt.Errorf("encryption required but no compatible encryption methods found between client (%v) and server (%v)",
-			negotiation.ClientConfig.CryptoMethods, negotiation.ServerConfig.CryptoMethods)
+		return withReason(audit.ReasonNoCommonCryptoMethod, fmt.Errorf("encryption required but no compatible encryption methods found between client (%v) and server (%v)",
+			negotiation.ClientConfig.CryptoMethods, negotiation.ServerConfig.CryptoMethods))
 	}
 
 	// If authentication is required but no compatible method was found, return error
 	if shouldAuthenticate && negotiation.NegotiatedAuth == AuthNone {
-		return fmt.Errorf("authentication required but no compatible authentication methods found between client (%v) and server (%v)",
-			negotiation.ClientConfig.AuthMethods, negotiation.ServerConfig.AuthMethods)
+		return withReason(audit.ReasonNoCommonAuthMethod, fmt.Errorf("authentication required but no compatible authentication methods found between client (%v) and server (%v)",
+			negotiation.ClientConfig.AuthMethods, negotiation.ServerConfig.AuthMethods))
 	}
 
 	return nil
@@ -2821,7 +2869,11 @@ func (a *Authenticator) performSSLAuthentication(ctx context.Context, negotiatio
 	}
 
 	if !negotiation.IsClient && sslAuth.tlsConn != nil {
-		negotiation.User = sslPeerFQU(sslAuth.tlsConn.ConnectionState())
+		state := sslAuth.tlsConn.ConnectionState()
+		negotiation.User = sslPeerFQU(state)
+		if len(state.PeerCertificates) > 0 {
+			negotiation.Credential = certCredential(state.PeerCertificates[0])
+		}
 	}
 
 	slog.Debug("✅ SSL: SSL authentication completed successfully", "destination", "cedar")
@@ -3329,7 +3381,7 @@ func (a *Authenticator) handleServerAuthentication(ctx context.Context, negotiat
 				slog.Info("🔐 SERVER: client offered no usable authentication method; authentication was not required, continuing unauthenticated", "destination", "cedar")
 				return nil
 			}
-			return fmt.Errorf("client has no more authentication methods to try")
+			return withReason(audit.ReasonClientGaveUp, fmt.Errorf("client has no more authentication methods to try"))
 		}
 
 		// Find a compatible method from the bitmask (prefer our order). Use the
@@ -3362,6 +3414,10 @@ func (a *Authenticator) handleServerAuthentication(ctx context.Context, negotiat
 
 		if selectedBitmask == 0 {
 			slog.Info("🔐 SERVER: No compatible authentication method found, client will retry", "destination", "cedar")
+			if a.auditHook != nil {
+				a.auditAttempt(ctx, AuthNone, negotiation, withReason(audit.ReasonNoMethodSelected,
+					fmt.Errorf("client offered methods 0x%x, none of which the server accepts", clientBitmask)))
+			}
 			continue
 		}
 
@@ -3369,6 +3425,7 @@ func (a *Authenticator) handleServerAuthentication(ctx context.Context, negotiat
 
 		// Perform the specific authentication method
 		err = a.performAuthentication(ctx, selectedMethod, negotiation)
+		a.auditAttempt(ctx, selectedMethod, negotiation, err)
 		if err != nil {
 			slog.Info(fmt.Sprintf("🔐 SERVER: Authentication method %s failed: %v", selectedMethod, err), "destination", "cedar")
 			// Continue the loop to wait for the client's next attempt. A failed
@@ -3385,6 +3442,7 @@ func (a *Authenticator) handleServerAuthentication(ctx context.Context, negotiat
 		if selectedMethod == AuthClaimToBe {
 			a.limitClaimToBe(negotiation)
 		}
+		a.auditStage = audit.StageKeyExchange
 
 		// After successful authentication, perform key exchange as in HTCondor's Authentication::exchangeKey
 		// For modern HTCondor with AESGCM crypto, the server always sends an empty key
@@ -3443,7 +3501,7 @@ func (a *Authenticator) performAuthentication(ctx context.Context, method AuthMe
 	case AuthKerberos:
 		return a.performKerberosAuthentication(ctx, negotiation)
 	default:
-		return fmt.Errorf("unsupported authentication method: %s", method)
+		return withReason(audit.ReasonMethodUnsupported, fmt.Errorf("unsupported authentication method: %s", method))
 	}
 }
 
