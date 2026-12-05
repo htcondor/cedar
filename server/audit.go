@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"net"
 
 	"github.com/htcondor/cedar/audit"
 	"github.com/htcondor/cedar/security"
@@ -30,10 +31,22 @@ func refusalReason(err error) audit.Reason {
 	return audit.ReasonLevelNotGranted
 }
 
+// auditHook is the hook the server reports to: Audit, else
+// SecurityConfig.Audit.
+func (s *Server) auditHook() audit.Hook {
+	if s.Audit != nil {
+		return s.Audit
+	}
+	if s.SecurityConfig != nil {
+		return s.SecurityConfig.Audit
+	}
+	return nil
+}
+
 // auditCommand reports an event about command cmd from peer on session neg
 // (nil for a raw command). It does nothing, and costs nothing, without a hook.
 func (s *Server) auditCommand(ctx context.Context, typ audit.Type, outcome audit.Outcome, reason audit.Reason, peer string, cmd int, neg *security.SecurityNegotiation, err error) {
-	h := s.Audit
+	h := s.auditHook()
 	if h == nil {
 		return
 	}
@@ -87,8 +100,8 @@ func (s *Server) auditHandlerResult(ctx context.Context, peer string, cmd int, n
 
 // auditCommandUnread reports a connection whose opening command integer could
 // not be read.
-func (s *Server) auditCommandUnread(ctx context.Context, peer string, err error) {
-	h := s.Audit
+func (s *Server) auditCommandUnread(ctx context.Context, conn net.Conn, err error) {
+	h := s.auditHook()
 	if h == nil {
 		return
 	}
@@ -102,7 +115,7 @@ func (s *Server) auditCommandUnread(ctx context.Context, peer string, err error)
 		Reason:    reason,
 		Stage:     audit.StageCommand,
 		Direction: audit.Inbound,
-		Peer:      peer,
+		Peer:      conn.RemoteAddr().String(),
 		Err:       err,
 	})
 }

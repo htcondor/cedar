@@ -281,7 +281,8 @@ type Server struct {
 	// sessions imported and ended through its own hook
 	// (security.SessionCache.SetAudit).
 	//
-	// Leaving it nil adds nothing to a connection. Called from connection
+	// When it is nil, SecurityConfig.Audit receives all of these instead.
+	// Leaving both nil adds nothing to a connection. Called from connection
 	// goroutines concurrently; it must be safe for that and must not block.
 	Audit audit.Hook
 
@@ -743,7 +744,7 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 	if err != nil {
 		_ = conn.Close()
 		err = pc.failed(fmt.Errorf("cedar/server: failed to read command: %w", err))
-		s.auditCommandUnread(ctx, conn.RemoteAddr().String(), err)
+		s.auditCommandUnread(ctx, conn, err)
 		return err
 	}
 
@@ -820,8 +821,10 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 			tr.done(ctx, err, outcome{refused: isRefusal(err)})
 			if authCmd := neg.ClientConfig.AuthorizedCommand(); isRefusal(err) {
 				s.auditRefused(ctx, peerAddr, authCmd, neg, err)
-			} else if err == nil {
+			} else {
+				// Authorized; a failure after that is sending the reply.
 				s.auditAllowed(ctx, peerAddr, authCmd, neg)
+				s.auditHandlerResult(ctx, peerAddr, authCmd, neg, err)
 			}
 			_ = conn.Close()
 			return err

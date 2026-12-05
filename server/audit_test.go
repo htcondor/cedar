@@ -101,6 +101,28 @@ func TestAuditFullHandshake(t *testing.T) {
 	}
 }
 
+// TestAuditSecurityConfigHook: with only SecurityConfig.Audit set, the
+// server reports its own events there too.
+func TestAuditSecurityConfigHook(t *testing.T) {
+	user := uniqueUser(t)
+	ran := make(chan limitsDispatch, 1)
+	srv := newClaimToBeServer(ran)
+	srv.FQUMapper = func(string, string) string { return user }
+	srv.Authorizer = func(perm, _, u string) bool { return u == user && perm == "READ" }
+	log := &auditLog{}
+	cfg := *srv.SecurityConfig
+	cfg.Audit = log.hook
+	srv.SecurityConfig = &cfg
+
+	_ = dispatchLimits(t, srv, ran, claimToBeClientConfig(readCmd, security.NewSessionCache()), 0)
+	want := []audit.Type{audit.AuthAttempt, audit.SessionCreated, audit.AuthzAllowed}
+	if got := eventTypes(log.take()); !slices.Equal(got, want) {
+		t.Fatalf("events %v, want %v", got, want)
+	}
+	_ = dispatchLimits(t, srv, ran, claimToBeClientConfig(adminCmd, security.NewSessionCache()), 0)
+	only(t, log.take(), audit.AuthzDenied)
+}
+
 // TestAuditRefusedCommand: a command the Authorizer refuses on the handshake
 // is reported once, as denied for the level it was not granted, and no session
 // is reported created.
@@ -227,7 +249,8 @@ func TestAuditResumeUnknownSession(t *testing.T) {
 		return err
 	})
 	failed := only(t, log.take(), audit.SessionResumeFailed)
-	if failed.Reason != audit.ReasonSessionNotFound || failed.Stage != audit.StageResume || failed.Outcome != audit.Failure {
+	if failed.Reason != audit.ReasonSessionNotFound || failed.Stage != audit.StageResume || failed.Outcome != audit.Failure ||
+		failed.SessionID != sesid || failed.Command != adminCmd {
 		t.Errorf("session.resume_failed %+v", failed)
 	}
 }
@@ -321,7 +344,7 @@ func TestAuditRawCommand(t *testing.T) {
 	log := &auditLog{}
 	srv.Audit = log.hook
 
-	send := func(cmd int) {
+	send := func(cmd int) error {
 		t.Helper()
 		serverConn, clientConn := net.Pipe()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -335,20 +358,27 @@ func TestAuditRawCommand(t *testing.T) {
 		if err := msg.FinishMessage(ctx); err != nil {
 			t.Fatal(err)
 		}
-		<-done
+		err := <-done
 		_ = clientConn.Close()
+		return err
 	}
 
-	send(okCmd)
+	if err := send(okCmd); err != nil {
+		t.Fatalf("raw command: %v", err)
+	}
 	if a := only(t, log.take(), audit.AuthzAllowed); a.Command != okCmd || a.User != UnauthenticatedFQU || a.Authenticated {
 		t.Errorf("raw authz.allowed %+v", a)
 	}
-	send(failCmd)
+	if err := send(failCmd); err == nil {
+		t.Fatal("failing handler: ServeConn returned nil")
+	}
 	events := log.take()
 	if f := only(t, events, audit.CommandFailed); f.Command != failCmd || f.Reason != audit.ReasonHandler || f.Err == nil {
 		t.Errorf("command.failed %+v", f)
 	}
-	send(unknownCmd)
+	if err := send(unknownCmd); err == nil {
+		t.Fatal("unknown raw command: ServeConn returned nil")
+	}
 	if d := only(t, log.take(), audit.AuthzDenied); d.Reason != audit.ReasonCommandNotFound || d.Command != unknownCmd {
 		t.Errorf("raw authz.denied %+v", d)
 	}

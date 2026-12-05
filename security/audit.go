@@ -64,6 +64,17 @@ func isIOError(err error) bool {
 	return errors.As(err, &op)
 }
 
+// resetAudit starts a server handshake's audit state afresh, so an
+// Authenticator used for more than one handshake reports each on its own.
+func (a *Authenticator) resetAudit() {
+	a.auditHook = a.config.Audit
+	a.auditStage = audit.StageRequest
+	a.auditCommand, a.auditCmdKnown = 0, false
+	a.resumeID, a.resumedFrom = "", ""
+	a.sessionExpiry, a.sessionLease = time.Time{}, 0
+	a.validCommands = 0
+}
+
 // emit sends e to the handshake's hook, filling in what every server event
 // shares.
 func (a *Authenticator) emit(ctx context.Context, e audit.Event) {
@@ -123,6 +134,9 @@ func (a *Authenticator) auditHandshake(ctx context.Context, neg *SecurityNegotia
 		if a.auditCmdKnown {
 			e.Command = a.auditCommand
 		}
+		if typ == audit.SessionResumeFailed {
+			e.SessionID = a.resumeID
+		}
 		sessionEvent(&e, neg)
 		a.emit(ctx, e)
 		return
@@ -154,11 +168,18 @@ func (a *Authenticator) auditAttempt(ctx context.Context, method AuthMethod, neg
 	if neg.ClientConfig != nil {
 		e.Command = neg.ClientConfig.AuthorizedCommand()
 	}
-	if err != nil {
+	switch {
+	case err != nil:
 		e.Outcome = audit.Failure
 		e.Reason = auditReason(ctx, err, audit.StageAuthenticate)
 		e.Err = err
-	} else {
+	case IsUnauthenticatedFQU(neg.User):
+		// The method completed without the peer presenting anything, as SSL
+		// does for a client with no certificate; the session is then treated
+		// as unauthenticated.
+		e.Outcome = audit.Failure
+		e.Reason = audit.ReasonNoCredential
+	default:
 		e.AuthenticatedAs = neg.User
 		e.Credential = neg.Credential
 	}

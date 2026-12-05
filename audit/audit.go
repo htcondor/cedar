@@ -129,6 +129,7 @@ const (
 
 	// HandshakeFailed at StageAuthenticate, and AuthAttempt.
 	ReasonAuthFailed        Reason = "auth_failed"        // the method ran and did not authenticate the peer
+	ReasonNoCredential      Reason = "no_credential"      // the method completed but the peer presented no credential (SSL without a client certificate)
 	ReasonNoMethodSelected  Reason = "no_method_selected" // the client offered no method the server accepts
 	ReasonClientGaveUp      Reason = "client_gave_up"     // the client ran out of methods while authentication was required
 	ReasonMethodUnsupported Reason = "method_unsupported" // the method is not implemented
@@ -155,11 +156,13 @@ const (
 	ReasonFileTransfer Reason = "file_transfer" // from a claim id, for file transfer
 	ReasonInherited    Reason = "inherited"     // handed down by a parent process
 	ReasonMinted       Reason = "minted"        // minted for a child process
+	ReasonClaimMinted  Reason = "claim_minted"  // minted with a new claim id (a startd)
 
 	// SessionEnded.
 	ReasonExpired     Reason = "expired"     // its duration or lease ran out
 	ReasonInvalidated Reason = "invalidated" // something invalidated it by id
 	ReasonCleared     Reason = "cleared"     // the whole cache was cleared
+	ReasonReplaced    Reason = "replaced"    // another session was stored under its id
 )
 
 // Credential is what an identity rests on, as the authentication method
@@ -173,8 +176,7 @@ type Credential struct {
 	Scopes  []string
 	Expires time.Time
 
-	// X.509 (SSL, and the TLS layer under SCITOKENS when the client sent a
-	// certificate).
+	// X.509 (SSL).
 	CertSubject string
 	CertIssuer  string
 	CertSerial  string

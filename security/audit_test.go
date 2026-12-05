@@ -202,3 +202,91 @@ func TestCertCredential(t *testing.T) {
 		t.Errorf("credential %+v", *c)
 	}
 }
+
+// TestSessionCacheAuditReplaced: a session displaced by another stored under
+// its id is reported ended; storing the same session again is not.
+func TestSessionCacheAuditReplaced(t *testing.T) {
+	c, log := newAuditedCache()
+	first := NewSessionEntry("dup", "a", nil, nil, time.Now().Add(time.Hour), 0, "")
+	c.Store(first)
+	c.Store(first)
+	if events := log.take(); len(events) != 0 {
+		t.Fatalf("re-storing a session reported %+v", events)
+	}
+	c.Store(NewSessionEntry("dup", "b", nil, nil, time.Now().Add(time.Hour), 0, ""))
+	if e := oneEvent(t, log.take(), audit.SessionEnded, audit.ReasonReplaced); e.SessionPeer != "a" {
+		t.Errorf("ended %+v, want the displaced session", e)
+	}
+
+	// storeNew takes an id only from an expired session, which it reports so.
+	c.Store(NewSessionEntry("old", "a", nil, nil, time.Now().Add(-time.Second), 0, ""))
+	_ = log.take()
+	if _, stored := c.storeNew(NewSessionEntry("old", "b", nil, nil, time.Now().Add(time.Hour), 0, "")); !stored {
+		t.Fatal("storeNew kept an expired session")
+	}
+	oneEvent(t, log.take(), audit.SessionEnded, audit.ReasonExpired)
+}
+
+// TestSessionCacheAuditPendingInherited: sessions inherited before a hook is
+// set are reported when it is, once; other imports are not held back.
+func TestSessionCacheAuditPendingInherited(t *testing.T) {
+	c := NewSessionCache()
+	inherited := NewSessionEntry("family", "<parent>", nil, nil, time.Time{}, 0, "")
+	c.Store(inherited)
+	c.reportImported(audit.ReasonInherited, inherited)
+	c.reportImported(audit.ReasonMinted, NewSessionEntry("minted", "<child>", nil, nil, time.Time{}, 0, ""))
+
+	log := &cacheAuditLog{cache: c}
+	c.SetAudit(log.hook)
+	if e := oneEvent(t, log.take(), audit.SessionImported, audit.ReasonInherited); e.SessionID != "family" {
+		t.Errorf("imported %+v", e)
+	}
+	c.SetAudit(log.hook)
+	if events := log.take(); len(events) != 0 {
+		t.Errorf("setting the hook again reported %+v", events)
+	}
+}
+
+// TestSessionCacheAuditMintedClaim: a startd's minted claim session is
+// reported imported, as the identity it authenticates.
+func TestSessionCacheAuditMintedClaim(t *testing.T) {
+	c, log := newAuditedCache()
+	mc, err := MintClaimSession(c, MintClaimOptions{Sinful: "<127.0.0.1:9618>", Birthdate: 1700000000, SequenceNum: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := oneEvent(t, log.take(), audit.SessionImported, audit.ReasonClaimMinted); e.SessionID != mc.SessionID() || !e.Authenticated {
+		t.Errorf("imported %+v", e)
+	}
+}
+
+// TestAuditAttemptNoCredential: a method that completes without the peer
+// presenting a credential is not reported as authenticating it.
+func TestAuditAttemptNoCredential(t *testing.T) {
+	var got []audit.Event
+	a := &Authenticator{auditHook: func(_ context.Context, e audit.Event) { got = append(got, e) }}
+	a.auditAttempt(context.Background(), AuthSSL, &SecurityNegotiation{User: "unauthenticated@unmapped"}, nil)
+	a.auditAttempt(context.Background(), AuthSSL, &SecurityNegotiation{User: "ssl@unmapped"}, nil)
+	if len(got) != 2 {
+		t.Fatalf("events %+v", got)
+	}
+	if got[0].Outcome != audit.Failure || got[0].Reason != audit.ReasonNoCredential || got[0].AuthenticatedAs != "" {
+		t.Errorf("anonymous attempt %+v", got[0])
+	}
+	if got[1].Outcome != audit.Success || got[1].AuthenticatedAs != "ssl@unmapped" {
+		t.Errorf("certificate attempt %+v", got[1])
+	}
+}
+
+// TestResetAudit: a second handshake on one Authenticator starts clean.
+func TestResetAudit(t *testing.T) {
+	a := &Authenticator{config: &SecurityConfig{}}
+	a.auditStage, a.auditCommand, a.auditCmdKnown = audit.StagePostAuth, 5, true
+	a.resumeID, a.resumedFrom, a.validCommands = "s", "<x>", 3
+	a.sessionExpiry, a.sessionLease = time.Now(), time.Minute
+	a.resetAudit()
+	if a.auditStage != audit.StageRequest || a.auditCmdKnown || a.auditCommand != 0 || a.resumeID != "" ||
+		a.resumedFrom != "" || a.validCommands != 0 || !a.sessionExpiry.IsZero() || a.sessionLease != 0 {
+		t.Errorf("state after reset: %+v", a)
+	}
+}

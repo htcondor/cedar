@@ -145,19 +145,31 @@ type SessionCache struct {
 	commandMap map[string]string // Maps {tag,addr,<cmd>} to session ID
 	lastSweep  time.Time         // when expired entries were last dropped
 	audit      audit.Hook        // see SetAudit
+	// pending are sessions inherited before a hook was set; SetAudit
+	// reports them. Inheritance happens once, when the global cache is
+	// first used, which is before any program can set a hook on it.
+	pending []*SessionEntry
 }
 
 // SetAudit makes the cache report sessions entering it without a handshake
 // (audit.SessionImported) and leaving it (audit.SessionEnded). Sessions a
 // handshake creates or resumes are reported by the handshake (see
 // SecurityConfig.Audit). The hook is called after the cache's lock is
-// released, on whichever goroutine changed the cache. Sessions already in the
-// cache when it is set are reported only when they end. nil turns reporting
+// released, on whichever goroutine changed the cache. Sessions inherited from
+// a parent process before it is set are reported when it is; other sessions
+// already in the cache are reported only when they end. nil turns reporting
 // off.
 func (c *SessionCache) SetAudit(h audit.Hook) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.audit = h
+	var pending []*SessionEntry
+	if h != nil {
+		pending, c.pending = c.pending, nil
+	}
+	c.mu.Unlock()
+	for _, entry := range pending {
+		audit.Emit(context.Background(), h, sessionAuditEvent(audit.SessionImported, audit.ReasonInherited, entry))
+	}
 }
 
 // sessionAuditEvent describes entry for the audit trail.
@@ -198,12 +210,37 @@ func reportEnded(h audit.Hook, reason audit.Reason, entries []*SessionEntry) {
 // reportImported reports a session that entered the cache without a
 // handshake.
 func (c *SessionCache) reportImported(reason audit.Reason, entry *SessionEntry) {
-	c.mu.RLock()
+	c.mu.Lock()
 	h := c.audit
-	c.mu.RUnlock()
+	if h == nil && reason == audit.ReasonInherited {
+		c.pending = append(c.pending, entry)
+	}
+	c.mu.Unlock()
 	if h != nil {
 		audit.Emit(context.Background(), h, sessionAuditEvent(audit.SessionImported, reason, entry))
 	}
+}
+
+// replacedLocked returns the entry storing entry under its id displaces, if
+// it is a different session. The caller holds c.mu.
+func (c *SessionCache) replacedLocked(entry *SessionEntry) *SessionEntry {
+	if old, ok := c.sessions[entry.id]; ok && old != entry {
+		return old
+	}
+	return nil
+}
+
+// reportReplaced reports old, displaced by another session under its id: as
+// expired if it had, else as replaced. Call it without c.mu held.
+func reportReplaced(h audit.Hook, old *SessionEntry) {
+	if h == nil || old == nil {
+		return
+	}
+	reason := audit.ReasonReplaced
+	if old.IsExpired() {
+		reason = audit.ReasonExpired
+	}
+	reportEnded(h, reason, []*SessionEntry{old})
 }
 
 // sessionSweepInterval bounds how often storing a session sweeps expired ones.
@@ -226,10 +263,12 @@ func NewSessionCache() *SessionCache {
 // Store adds or updates a session in the cache
 func (c *SessionCache) Store(entry *SessionEntry) {
 	c.mu.Lock()
+	replaced := c.replacedLocked(entry)
 	c.sessions[entry.id] = entry
 	ended := c.sweepExpiredLocked()
 	h := c.audit
 	c.mu.Unlock()
+	reportReplaced(h, replaced)
 	reportEnded(h, audit.ReasonExpired, ended)
 }
 
@@ -258,11 +297,15 @@ func (c *SessionCache) sweepExpiredLocked() []*SessionEntry {
 // the same way (KeyCache::emplace).
 func (c *SessionCache) storeNew(entry *SessionEntry) (*SessionEntry, bool) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if old, ok := c.sessions[entry.id]; ok && !old.IsExpired() {
+		c.mu.Unlock()
 		return old, false
 	}
+	replaced := c.replacedLocked(entry)
 	c.sessions[entry.id] = entry
+	h := c.audit
+	c.mu.Unlock()
+	reportReplaced(h, replaced)
 	return entry, true
 }
 

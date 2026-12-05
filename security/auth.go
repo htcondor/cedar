@@ -709,6 +709,7 @@ type Authenticator struct {
 	auditStage    audit.Stage
 	auditCommand  int           // the command the peer asked for, once known
 	auditCmdKnown bool          // whether auditCommand is set
+	resumeID      string        // the session id a resumption named
 	resumedFrom   string        // address a resumed session was created with
 	sessionExpiry time.Time     // a created session's expiry
 	sessionLease  time.Duration // and lease
@@ -1293,8 +1294,7 @@ func (a *Authenticator) ServerHandshake(ctx context.Context) (*SecurityNegotiati
 // security ClassAd is read from the same message.
 func (a *Authenticator) ServerHandshakeWithMessage(ctx context.Context, msg *message.Message, command int) (*SecurityNegotiation, error) {
 	start := time.Now()
-	a.auditHook = a.config.Audit
-	a.auditStage = audit.StageRequest
+	a.resetAudit()
 	neg, err := a.serverHandshake(ctx, msg, command)
 	if neg != nil {
 		neg.HandshakeStart, neg.HandshakeDuration = start, time.Since(start)
@@ -1325,6 +1325,19 @@ func (a *Authenticator) serverHandshake(ctx context.Context, msg *message.Messag
 		if sid, ok := clientAd.EvaluateAttrString("Sid"); ok {
 			slog.Info(fmt.Sprintf("🔐 SERVER: Received session resumption request for %s", redactSessionID(sid)), "destination", "cedar")
 			a.auditStage = audit.StageResume
+			a.resumeID = sid
+			if a.auditHook != nil {
+				// What the peer asked to run, for a resumption refused before
+				// handleSessionResumption reads it.
+				asked := SecurityConfig{Command: command}
+				if c, ok := clientAd.EvaluateAttrInt("Command"); ok {
+					asked.Command = int(c)
+				}
+				if c, ok := clientAd.EvaluateAttrInt("AuthCommand"); ok {
+					asked.AuthCommand = int(c)
+				}
+				a.auditCommand, a.auditCmdKnown = asked.AuthorizedCommand(), true
+			}
 			neg, err := a.handleSessionResumption(ctx, sid, clientAd, command)
 			if neg != nil {
 				neg.Trace = trace
@@ -2001,7 +2014,6 @@ func (a *Authenticator) storeSession(negotiation *SecurityNegotiation, sessionID
 	// Calculate expiration time
 	expiration := time.Now().Add(time.Duration(durationSecs) * time.Second)
 	lease := time.Duration(leaseSecs) * time.Second
-	a.sessionExpiry, a.sessionLease = expiration, lease
 
 	// Get client address from stream (server sees the client's address)
 	clientAddr := a.config.PeerName
@@ -2019,6 +2031,7 @@ func (a *Authenticator) storeSession(negotiation *SecurityNegotiation, sessionID
 	// Store in cache. The id was generated here, so it replaces anything a
 	// peer may have placed under it (see storeClientSession).
 	cache.Store(entry)
+	a.sessionExpiry, a.sessionLease = expiration, lease
 
 	slog.Info(fmt.Sprintf("🔐 SERVER: Created and cached session %s (duration: %ds, lease: %ds)",
 		redactSessionID(sessionID), durationSecs, leaseSecs), "destination", "cedar")
