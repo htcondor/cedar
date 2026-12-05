@@ -43,6 +43,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/htcondor/cedar/audit"
 )
 
 // SciTokenClaims holds the claims of a verified SciToken.
@@ -712,6 +713,16 @@ func sciTokenHTTPClient(c *http.Client) *http.Client {
 // the token's "issuer,subject"; the peer then authenticates as the mapped
 // user. It returns that user, as an FQU, and the token's bounding set.
 func verifyPeerSciToken(ctx context.Context, cfg *SecurityConfig, token string) (string, []string, error) {
+	user, claims, err := verifyPeerSciTokenClaims(ctx, cfg, token)
+	if err != nil {
+		return "", nil, err
+	}
+	return user, claims.AuthorizationLimits, nil
+}
+
+// verifyPeerSciTokenClaims is verifyPeerSciToken, returning the verified
+// claims rather than only their bounding set.
+func verifyPeerSciTokenClaims(ctx context.Context, cfg *SecurityConfig, token string) (string, *SciTokenClaims, error) {
 	if cfg == nil || cfg.SciTokensMapper == nil {
 		return "", nil, errors.New("no SCITOKENS mapping is configured, so no SciToken is accepted")
 	}
@@ -733,7 +744,21 @@ func verifyPeerSciToken(ctx context.Context, cfg *SecurityConfig, token string) 
 	if err != nil {
 		return "", nil, err
 	}
-	return cfg.CanonicalUser(user), claims.AuthorizationLimits, nil
+	return cfg.CanonicalUser(user), claims, nil
+}
+
+// sciTokenCredential describes a verified SciToken.
+func sciTokenCredential(c *SciTokenClaims) *audit.Credential {
+	cred := &audit.Credential{
+		Issuer:  c.Issuer,
+		Subject: c.Subject,
+		ID:      c.JWTID,
+		Scopes:  scopeList(c.Scope),
+	}
+	if c.ExpiresAt > 0 {
+		cred.Expires = time.Unix(c.ExpiresAt, 0)
+	}
+	return cred
 }
 
 // ConvertJWKToPublicKey converts a JWK to a public key for verification

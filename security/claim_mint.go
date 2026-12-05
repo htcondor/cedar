@@ -47,6 +47,7 @@ import (
 	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
+	"github.com/htcondor/cedar/audit"
 )
 
 // secSessionKeyLengthV9 is the number of random bytes a modern startd feeds to
@@ -386,6 +387,7 @@ func MintClaimSession(cache *SessionCache, opts MintClaimOptions) (*MintedClaim,
 	entry := NewSessionEntry(sessionID, opts.PeerAddr, keyInfo, policy, claimExpiration(policy, opts.Lifetime), 0, opts.Tag)
 	entry.SetInherited(true) // minted at runtime; never persist to disk
 	cache.Store(entry)
+	cache.reportImported(audit.ReasonClaimMinted, entry)
 
 	mapClaimCommands(cache, policy, sessionID, ClaimSessionOptions{
 		PeerAddr:           opts.PeerAddr,

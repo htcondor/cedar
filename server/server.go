@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
+	"github.com/htcondor/cedar/audit"
 	"github.com/htcondor/cedar/commands"
 	"github.com/htcondor/cedar/message"
 	"github.com/htcondor/cedar/security"
@@ -270,6 +271,21 @@ type Server struct {
 	// concurrently; it must be safe for that and must not block.
 	TraceCommand func(ctx context.Context, cmd TracedCommand) (context.Context, func(TraceResult))
 
+	// Audit, if set, receives the server's security events (see package
+	// audit): every command authorized (audit.AuthzAllowed) or refused
+	// (audit.AuthzDenied), a handler that failed (audit.CommandFailed), and a
+	// connection whose opening command could not be read. It is also the
+	// security handshake's hook for every connection, replacing
+	// SecurityConfig.Audit, so failed handshakes, authentication attempts and
+	// sessions created or resumed reach it too. The session cache reports
+	// sessions imported and ended through its own hook
+	// (security.SessionCache.SetAudit).
+	//
+	// When it is nil, SecurityConfig.Audit receives all of these instead.
+	// Leaving both nil adds nothing to a connection. Called from connection
+	// goroutines concurrently; it must be safe for that and must not block.
+	Audit audit.Hook
+
 	pending atomic.Int64
 
 	mu       sync.RWMutex
@@ -394,14 +410,14 @@ func (s *Server) CommandPerms(command int) []string {
 //     the security-level and bounding-set checks alone.
 func (s *Server) sessionSatisfies(realCmd int, peerAddr string, neg *security.SecurityNegotiation) error {
 	if neg == nil {
-		return fmt.Errorf("no negotiated session")
+		return &reasoned{audit.ReasonProtocol, fmt.Errorf("no negotiated session")}
 	}
 	// Security level, re-evaluated against CURRENT policy: a persisted/resumed
 	// session may cross a reconfig or restart, so a command that now mandates
 	// authentication or encryption is refused on a session that lacks it,
 	// regardless of what the session was originally granted.
 	if !s.commandLevelSatisfied(realCmd, neg.Authentication, neg.Encryption) {
-		return fmt.Errorf("session (authenticated=%t encrypted=%t) does not meet the command's security level", neg.Authentication, neg.Encryption)
+		return &reasoned{audit.ReasonSecurityLevel, fmt.Errorf("session (authenticated=%t encrypted=%t) does not meet the command's security level", neg.Authentication, neg.Encryption)}
 	}
 	// The credential's bounding set comes before the Authorizer, as in
 	// DaemonCore (daemon_command.cpp): a level it excludes is refused whatever
@@ -409,7 +425,7 @@ func (s *Server) sessionSatisfies(realCmd int, peerAddr string, neg *security.Se
 	// for a resumed or kept-alive session.
 	perms := s.CommandPerms(realCmd)
 	if !security.AuthorizationLimitsPermit(neg.AuthorizationLimits, perms) {
-		return fmt.Errorf("authorization levels %v are outside the session's authorization limits %v", perms, neg.AuthorizationLimits)
+		return &reasoned{audit.ReasonOutsideLimits, fmt.Errorf("authorization levels %v are outside the session's authorization limits %v", perms, neg.AuthorizationLimits)}
 	}
 	// Authorization, also re-evaluated against the CURRENT Authorizer rather than
 	// the session's advertised ValidCommands (which may be stale after a policy
@@ -417,7 +433,7 @@ func (s *Server) sessionSatisfies(realCmd int, peerAddr string, neg *security.Se
 	if s.Authorizer != nil {
 		user := authorizationUser(neg.User, neg.Authentication)
 		if !s.authorized(realCmd, peerAddr, user) {
-			return fmt.Errorf("identity %q does not satisfy any of the command's authorization levels %v", user, perms)
+			return &reasoned{audit.ReasonLevelNotGranted, fmt.Errorf("identity %q does not satisfy any of the command's authorization levels %v", user, perms)}
 		}
 	}
 	return nil
@@ -727,7 +743,9 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 	cmd, err := msg.GetInt(ctx)
 	if err != nil {
 		_ = conn.Close()
-		return pc.failed(fmt.Errorf("cedar/server: failed to read command: %w", err))
+		err = pc.failed(fmt.Errorf("cedar/server: failed to read command: %w", err))
+		s.auditCommandUnread(ctx, conn, err)
+		return err
 	}
 
 	if cmd == commands.DC_AUTHENTICATE {
@@ -743,6 +761,9 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 		// read-only during the handshake. Without this, concurrent handshakes race
 		// on -- and clobber each other's -- ECDH key. (Shared config = data race.)
 		connConfig := *s.SecurityConfig
+		if s.Audit != nil {
+			connConfig.Audit = s.Audit
+		}
 		auth := security.NewAuthenticator(&connConfig, st)
 		if s.SecurityConfigForCommand != nil {
 			// Select a per-command policy once the handshake reveals the command,
@@ -771,6 +792,7 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 			_ = conn.Close()
 			var refused *security.CommandRefusedError
 			if errors.As(err, &refused) {
+				s.auditRefused(ctx, peerAddr, refused.Command, refused.Negotiation, refused.Err)
 				if s.TraceCommand != nil && refused.Negotiation != nil {
 					s.traceHandshakeRefusal(ctx, st, peerAddr, refused.Negotiation, refused.Err)
 				}
@@ -797,6 +819,13 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 			hctx, tr := s.startTrace(ctx, st, TracedCommand{Command: realCmd, Peer: peerAddr, Negotiation: neg, Trace: neg.Trace, Trusted: trusted})
 			err := s.answerSessionCommand(hctx, st, peerAddr, neg)
 			tr.done(ctx, err, outcome{refused: isRefusal(err)})
+			if authCmd := neg.ClientConfig.AuthorizedCommand(); isRefusal(err) {
+				s.auditRefused(ctx, peerAddr, authCmd, neg, err)
+			} else {
+				// Authorized; a failure after that is sending the reply.
+				s.auditAllowed(ctx, peerAddr, authCmd, neg)
+				s.auditHandlerResult(ctx, peerAddr, authCmd, neg, err)
+			}
 			_ = conn.Close()
 			return err
 		}
@@ -820,9 +849,11 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 			// establishing a permissive session and then sending a privileged command.
 			if err := s.commandRefusal(realCmd, peerAddr, neg); err != nil {
 				tr.done(ctx, err, outcome{refused: true})
+				s.auditRefused(ctx, peerAddr, realCmd, neg, err)
 				_ = conn.Close()
 				return err
 			}
+			s.auditAllowed(ctx, peerAddr, realCmd, neg)
 			h, _ := s.lookup(realCmd)
 			c := &Conn{
 				Stream:      st,
@@ -838,6 +869,7 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 				return nil
 			}
 			c.trace.done(ctx, err, outcome{keepAlive: err == nil && c.keepAlive})
+			s.auditHandlerResult(ctx, peerAddr, realCmd, neg, err)
 			if err != nil {
 				_ = conn.Close()
 				return err
@@ -858,16 +890,19 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 	}
 
 	// Raw command path: no handshake, payload follows in the same message.
+	peer := conn.RemoteAddr().String()
 	h, ok := s.lookup(cmd)
 	if !ok || !h.raw {
 		_ = conn.Close()
-		return fmt.Errorf("cedar/server: no raw handler for command %d (%s)", cmd, commands.GetCommandName(cmd))
+		err := fmt.Errorf("cedar/server: no raw handler for command %d (%s)", cmd, commands.GetCommandName(cmd))
+		s.auditCommand(ctx, audit.AuthzDenied, audit.Denied, audit.ReasonCommandNotFound, peer, cmd, nil, err)
+		return err
 	}
 	if err := pc.done(); err != nil {
 		_ = conn.Close()
 		return err
 	}
-	peer := conn.RemoteAddr().String()
+	s.auditAllowed(ctx, peer, cmd, nil)
 	hctx, tr := s.startTrace(ctx, st, TracedCommand{Command: cmd, Peer: peer, Raw: true})
 	c := &Conn{
 		Stream:     st,
@@ -882,6 +917,7 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 		return nil
 	}
 	c.trace.done(ctx, err, outcome{})
+	s.auditHandlerResult(ctx, peer, cmd, nil, err)
 	_ = conn.Close()
 	return err
 }

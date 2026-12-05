@@ -287,6 +287,17 @@ const (
 	CREDD_NOP         = CREDD_BASE + 100 // NOP (Win32 only)
 )
 
+// Audit commands. They take numbers in the block HTCondorDB uses
+// (TRANSFERD_BASE in condor_commands.h, unused by C++ HTCondor), after
+// HTCondorDB's own commands (74000-74007).
+const (
+	HTCONDORDB_BASE = 74000
+
+	// AUDIT_READ reads a daemon's audit journal: from a sequence number,
+	// optionally following new records.
+	AUDIT_READ = HTCONDORDB_BASE + 8
+)
+
 // CommandType represents the different types of HTCondor commands
 type CommandType int
 
@@ -313,6 +324,12 @@ type CommandInfo struct {
 
 // commandTable maps command codes to their information
 var commandTable = map[int]CommandInfo{
+	AUDIT_READ: {
+		Name:        "AUDIT_READ",
+		Code:        AUDIT_READ,
+		Type:        OtherCommand,
+		Description: "Read a daemon's audit journal",
+	},
 	// Commonly used collector commands
 	QUERY_STARTD_ADS: {
 		Name:        "QUERY_STARTD_ADS",
