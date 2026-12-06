@@ -110,24 +110,31 @@ func putClassAdToMessageWithOptions(m *Message, ad *classad.ClassAd, config *Put
 	excludePrivateV2 := excludePrivate || (config.PeerVersion != nil &&
 		!config.PeerVersion.BuiltSinceVersion(9, 9, 0))
 
-	// Get all available attributes
+	// Resolve every attribute to send -- name and expression both -- before the
+	// count goes on the wire. The count must equal the expressions that follow: a
+	// reader takes whatever comes next as the next expression, so one short leaves
+	// it reading MyType as an expression and the rest of the stream misaligned.
+	// Resolving first means nothing that happens to the ad once the count is
+	// written can make the two disagree, and leaves no ad access in the loop below,
+	// which may block on the network.
+	//
+	// A ClassAd is not safe for concurrent use: a caller must not change an ad
+	// while it is being sent. This does not make that safe; it keeps the count
+	// and the expressions from disagreeing.
 	allAttrs := ad.GetAttributes()
-
-	// Build the final attribute list considering whitelist and privacy
-	var attrsToSend []string
-
+	var toSend []attrExpr
 	if len(config.Whitelist) > 0 {
 		// Use whitelist mode - only send whitelisted attributes
-		attrsToSend = filterAttributesByWhitelist(allAttrs, ad, config.Whitelist,
+		toSend = filterAttributesByWhitelist(allAttrs, ad, config.Whitelist,
 			excludePrivate, excludePrivateV2, config.EncryptedAttrs, config.Options)
 	} else {
 		// Send all attributes (filtered by privacy)
-		attrsToSend = filterAttributesByPrivacy(allAttrs,
+		toSend = filterAttributesByPrivacy(allAttrs, ad,
 			excludePrivate, excludePrivateV2, config.EncryptedAttrs)
 	}
 
 	// Count expressions (excluding MyType/TargetType which are handled separately)
-	numExprs := len(attrsToSend)
+	numExprs := len(toSend)
 
 	// Add server time if requested
 	sendServerTime := (config.Options & PutClassAdServerTime) != 0
@@ -159,12 +166,8 @@ func putClassAdToMessageWithOptions(m *Message, ad *classad.ClassAd, config *Put
 	encryptSecrets := sc != nil && !sc.CryptoForSecretIsNoop()
 
 	// Write each expression as "attr = value" string
-	for _, attr := range attrsToSend {
-		// Get the expression for this attribute
-		expr, exists := ad.Lookup(attr)
-		if !exists {
-			continue // Should not happen if filtering worked correctly
-		}
+	for i := range toSend {
+		attr, expr := toSend[i].name, &toSend[i].expr
 
 		// Format as HTCondor attribute assignment, unparsed as OLD ClassAd to match
 		// how the value will be read back: _putClassAd() serializes with
@@ -665,9 +668,20 @@ func tryInsertLiteral(ad *classad.ClassAd, attr, valueStr string) error {
 
 // Helper functions for ClassAd options processing
 
-// filterAttributesByPrivacy filters attributes based on privacy settings
-func filterAttributesByPrivacy(attrs []string, excludePrivate, excludePrivateV2 bool, encryptedAttrs []string) []string {
-	var result []string
+// attrExpr is an attribute to send and the expression it had when the list was
+// built.
+type attrExpr struct {
+	name string
+	// expr is held by value: a pointer kept in the slice would move every
+	// Lookup's result to the heap, an allocation per attribute.
+	expr classad.Expr
+}
+
+// filterAttributesByPrivacy resolves the attributes of ad not excluded as private.
+// An attribute in attrs that the ad no longer holds is left out.
+func filterAttributesByPrivacy(attrs []string, ad *classad.ClassAd, excludePrivate, excludePrivateV2 bool,
+	encryptedAttrs []string) []attrExpr {
+	result := make([]attrExpr, 0, len(attrs))
 
 	for _, attr := range attrs {
 		// Check privacy constraints
@@ -681,7 +695,11 @@ func filterAttributesByPrivacy(attrs []string, excludePrivate, excludePrivateV2 
 			}
 		}
 
-		result = append(result, attr)
+		expr, ok := ad.Lookup(attr)
+		if !ok {
+			continue
+		}
+		result = append(result, attrExpr{name: attr, expr: *expr})
 	}
 
 	return result
@@ -689,9 +707,9 @@ func filterAttributesByPrivacy(attrs []string, excludePrivate, excludePrivateV2 
 
 // filterAttributesByWhitelist filters attributes using whitelist with privacy checks
 func filterAttributesByWhitelist(allAttrs []string, ad *classad.ClassAd, whitelist []string,
-	excludePrivate, excludePrivateV2 bool, encryptedAttrs []string, options PutClassAdOptions) []string {
+	excludePrivate, excludePrivateV2 bool, encryptedAttrs []string, options PutClassAdOptions) []attrExpr {
 
-	var result []string
+	result := make([]attrExpr, 0, min(len(whitelist), len(allAttrs)))
 
 	// Convert whitelist to map for faster lookup
 	whitelistMap := make(map[string]bool)
@@ -712,7 +730,8 @@ func filterAttributesByWhitelist(allAttrs []string, ad *classad.ClassAd, whiteli
 		}
 
 		// Must exist in the ClassAd
-		if _, exists := ad.Lookup(attr); !exists {
+		expr, exists := ad.Lookup(attr)
+		if !exists {
 			continue
 		}
 
@@ -727,7 +746,7 @@ func filterAttributesByWhitelist(allAttrs []string, ad *classad.ClassAd, whiteli
 			}
 		}
 
-		result = append(result, attr)
+		result = append(result, attrExpr{name: attr, expr: *expr})
 	}
 
 	return result
