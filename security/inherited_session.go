@@ -34,6 +34,7 @@ import (
 
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/htcondor/cedar/addresses"
+	"github.com/htcondor/cedar/audit"
 	"github.com/htcondor/cedar/commands"
 	"golang.org/x/crypto/hkdf"
 )
@@ -534,6 +535,7 @@ func registerInheritedSessions(cache *SessionCache) (int, error) {
 
 		entry.SetInherited(true) // re-imported from env each start; never persist
 		cache.Store(entry)
+		cache.reportImported(audit.ReasonInherited, entry)
 
 		// Map commands to this session so the client handshake can attempt session
 		// resumption for those commands (e.g., DC_CHILDALIVE from child daemons).

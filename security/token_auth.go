@@ -41,6 +41,7 @@ import (
 	"github.com/pkg/errors"
 	"golang.org/x/crypto/hkdf"
 
+	"github.com/htcondor/cedar/audit"
 	"github.com/htcondor/cedar/message"
 )
 
@@ -171,6 +172,9 @@ type TokenAuthData struct {
 	// AuthorizationLimits is the bounding set the token's scope claim sets
 	// (server side; nil if it sets none).
 	AuthorizationLimits []string
+	// Credential describes the token, from its claims (server side). It is
+	// reported only once the exchange proves the token was signed.
+	Credential *audit.Credential
 	// Error handling for graceful handshake completion
 	AuthError   error // Stored authentication error
 	ErrorStatus int   // AUTH_PW status to send (AUTH_PW_A_OK or AUTH_PW_ERROR)
@@ -293,6 +297,7 @@ func (a *Authenticator) performTokenAuthenticationServer(ctx context.Context, me
 
 	// The token authenticated the peer, so its scope bounds the session.
 	negotiation.AuthorizationLimits = authData.AuthorizationLimits
+	negotiation.Credential = authData.Credential
 
 	// Store session key and authenticated user info
 	negotiation.setSharedSecret(authData.SessionKey)
@@ -1044,6 +1049,8 @@ func (a *Authenticator) validateTokenAndDeriveKeys(authData *TokenAuthData, nego
 		}
 		authData.AuthorizationLimits = tokenAuthorizationLimits(scopeStr)
 	}
+
+	authData.Credential = tokenCredential(claims, keyID)
 
 	// For AKEP2 protocol, we need to derive the signature from the signing key and token
 	// This simulates HTCondor's token signature computation

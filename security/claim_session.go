@@ -40,6 +40,7 @@ import (
 	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
+	"github.com/htcondor/cedar/audit"
 )
 
 // Match-session identities and auth method, mirroring the constants in
@@ -272,7 +273,7 @@ func ImportClaimSession(cache *SessionCache, claimID string, opts ClaimSessionOp
 
 	entry := NewSessionEntry(sesid, opts.PeerAddr, keyInfo, policy, expiration, 0, opts.Tag)
 	entry.SetInherited(true) // derived from a claim id at runtime; never persist to disk
-	if err := storeClaimEntry(cache, entry); err != nil {
+	if err := storeClaimEntry(cache, entry, audit.ReasonClaim); err != nil {
 		return "", err
 	}
 
@@ -339,7 +340,7 @@ func ImportFileTransferSession(cache *SessionCache, claimID string, opts ClaimSe
 
 	entry := NewSessionEntry(ftID, opts.PeerAddr, keyInfo, policy, expiration, 0, opts.Tag)
 	entry.SetInherited(true)
-	if err := storeClaimEntry(cache, entry); err != nil {
+	if err := storeClaimEntry(cache, entry, audit.ReasonFileTransfer); err != nil {
 		return "", err
 	}
 
@@ -417,8 +418,13 @@ func mapClaimCommands(cache *SessionCache, policy *classad.ClassAd, sesid string
 // Importing the same claim again finds a session with the same key and keeps
 // it; a different key under that id is refused, as HTCondor's
 // CreateNonNegotiatedSecuritySession refuses an existing id.
-func storeClaimEntry(cache *SessionCache, entry *SessionEntry) error {
-	if old, stored := cache.storeNew(entry); stored || sameSessionKey(old, entry) {
+func storeClaimEntry(cache *SessionCache, entry *SessionEntry, reason audit.Reason) error {
+	old, stored := cache.storeNew(entry)
+	if stored {
+		cache.reportImported(reason, entry)
+		return nil
+	}
+	if sameSessionKey(old, entry) {
 		return nil
 	}
 	return fmt.Errorf("security session %s already exists with a different key", redactSessionID(entry.ID()))
