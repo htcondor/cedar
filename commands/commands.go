@@ -288,14 +288,17 @@ const (
 )
 
 // Audit commands. They take numbers in the block HTCondorDB uses
-// (TRANSFERD_BASE in condor_commands.h, unused by C++ HTCondor), after
-// HTCondorDB's own commands (74000-74007).
+// (TRANSFERD_BASE in condor_commands.h, unused by C++ HTCondor). The block is
+// split: HTCondorDB's own commands take 74000-74499, audit commands 74500 and up.
 const (
 	HTCONDORDB_BASE = 74000
 
+	// AUDIT_BASE is the first number of the audit commands' half of the block.
+	AUDIT_BASE = HTCONDORDB_BASE + 500
+
 	// AUDIT_READ reads a daemon's audit journal: from a sequence number,
 	// optionally following new records.
-	AUDIT_READ = HTCONDORDB_BASE + 8
+	AUDIT_READ = AUDIT_BASE
 )
 
 // CommandType represents the different types of HTCondor commands
