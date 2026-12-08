@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"net"
 
@@ -111,17 +112,24 @@ func (s *Server) auditHandlerResult(ctx context.Context, st *stream.Stream, peer
 }
 
 // auditCommandUnread reports a connection whose opening command integer could
-// not be read.
-func (s *Server) auditCommandUnread(ctx context.Context, conn net.Conn, err error) {
+// not be read. opening, if not nil, recorded what the peer sent.
+func (s *Server) auditCommandUnread(ctx context.Context, conn net.Conn, pc *pendingConn, opening *openingConn, err error) {
 	h := s.auditHook()
 	if h == nil {
 		return
 	}
-	reason := audit.ReasonIO
-	if ctx.Err() != nil {
+	var reason audit.Reason
+	switch {
+	case ctx.Err() != nil:
 		reason = audit.ReasonCanceled
+	case pc.expired.Load():
+		reason = audit.ReasonDeadline
+	case opening == nil:
+		reason = audit.ReasonIO
+	default:
+		reason = opening.reason()
 	}
-	audit.Emit(ctx, h, audit.Event{
+	e := audit.Event{
 		Type:      audit.HandshakeFailed,
 		Outcome:   audit.Failure,
 		Reason:    reason,
@@ -129,5 +137,115 @@ func (s *Server) auditCommandUnread(ctx context.Context, conn net.Conn, err erro
 		Direction: audit.Inbound,
 		Peer:      conn.RemoteAddr().String(),
 		Err:       err,
-	})
+	}
+	if opening != nil {
+		e.Opening = opening.opening()
+	}
+	audit.Emit(ctx, h, e)
+}
+
+// openingLen is how many of a peer's first bytes openingConn records.
+const openingLen = 8
+
+// openingConn is the connection a stream reads the opening command through
+// when the server has an audit hook. It records the first openingLen bytes
+// the peer sends and the first error reading failed with, so a connection
+// whose command cannot be read can be reported for what the peer did: closed
+// at once, sent something that is not CEDAR, or sent a frame and stopped.
+//
+// The stream asks for exactly as many bytes as it needs (a five-byte frame
+// header first), so for the record to hold the peer's first openingLen bytes
+// rather than the first five, a read for fewer than are still to record reads
+// into the record instead and hands the stream its share. The rest is handed
+// out on the following reads, before conn is read again.
+//
+// It is used from the connection's goroutine alone.
+type openingConn struct {
+	net.Conn
+	head [openingLen]byte
+	n    int   // bytes of head recorded
+	off  int   // bytes of head handed to the reader
+	err  error // the first error reading conn returned
+}
+
+func (c *openingConn) Read(p []byte) (int, error) {
+	if c.off < c.n {
+		k := copy(p, c.head[c.off:c.n])
+		c.off += k
+		if c.off < c.n {
+			return k, nil
+		}
+		return k, c.err
+	}
+	if room := len(c.head) - c.n; room > 0 && len(p) < room {
+		k, err := c.Conn.Read(c.head[c.n:])
+		c.n += k
+		c.noteErr(err)
+		m := copy(p, c.head[c.off:c.n])
+		c.off += m
+		if c.off < c.n {
+			// Keep the error for the read that hands out the last byte.
+			return m, nil
+		}
+		return m, err
+	}
+	k, err := c.Conn.Read(p)
+	c.noteErr(err)
+	if c.n < len(c.head) {
+		m := copy(c.head[c.n:], p[:k])
+		c.n += m
+		c.off += m
+	}
+	return k, err
+}
+
+func (c *openingConn) noteErr(err error) {
+	if err != nil && c.err == nil {
+		c.err = err
+	}
+}
+
+// drained reports whether everything read from conn has been handed out.
+func (c *openingConn) drained() bool { return c.off == c.n }
+
+// opening returns a copy of the bytes recorded.
+func (c *openingConn) opening() []byte {
+	if c.n == 0 {
+		return nil
+	}
+	return append([]byte(nil), c.head[:c.n]...)
+}
+
+// reason classifies a failure to read the opening command, other than the
+// context ending or the handshake deadline: nothing was sent; what was sent
+// does not open a CEDAR frame; reading failed part way; or the bytes read
+// were framed but did not hold a command (the stream or message layer
+// rejected them without a read failing).
+func (c *openingConn) reason() audit.Reason {
+	head := c.head[:c.n]
+	switch {
+	case len(head) == 0:
+		return audit.ReasonNoData
+	case !cedarFrameStart(head):
+		return audit.ReasonProtocol
+	case c.err != nil:
+		return audit.ReasonIO
+	default:
+		return audit.ReasonProtocol
+	}
+}
+
+// cedarFrameStart reports whether b, a connection's first bytes, could begin
+// a CEDAR frame: [1 byte end flag][4 bytes big-endian length]. A client's
+// first frame ends its message or does not (end flag 1 or 0), and its length
+// is at most stream.MaxMessageSize, which the stream enforces. An HTTP
+// request, a TLS record (0x16) or an SSH banner fails on the first byte.
+func cedarFrameStart(b []byte) bool {
+	if len(b) == 0 || b[0] > stream.EndFlagComplete {
+		return false
+	}
+	if len(b) >= stream.NormalHeaderSize {
+		return binary.BigEndian.Uint32(b[1:stream.NormalHeaderSize]) <= stream.MaxMessageSize
+	}
+	return true
 }
