@@ -2,6 +2,7 @@ package security
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
 	"fmt"
 	"os"
@@ -522,8 +523,13 @@ func (c *SessionCache) Size() int {
 	return len(c.sessions)
 }
 
-// GenerateSessionID generates a unique session ID
-// Format: hostname:pid:timestamp:counter
+// GenerateSessionID generates a unique session ID.
+// Format: hostname:pid:timestamp:counter:random
+//
+// Hostname and pid do not tell processes apart: containers in one pod share a
+// hostname and each can run as PID 1. The random part keeps two such
+// processes that mint an id in the same second with the same counter from
+// minting the same id.
 func GenerateSessionID(counter int) string {
 	hostname, err := os.Hostname()
 	if err != nil {
@@ -533,5 +539,8 @@ func GenerateSessionID(counter int) string {
 	pid := os.Getpid()
 	timestamp := time.Now().Unix()
 
-	return fmt.Sprintf("%s:%d:%d:%d", hostname, pid, timestamp, counter)
+	var nonce [8]byte
+	_, _ = rand.Read(nonce[:]) // crypto/rand.Read does not fail
+
+	return fmt.Sprintf("%s:%d:%d:%d:%x", hostname, pid, timestamp, counter, nonce)
 }
