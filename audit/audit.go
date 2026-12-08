@@ -48,7 +48,8 @@ const (
 	SessionResumed Type = "session.resumed"
 
 	// SessionResumeFailed: a peer asked to resume a session the server would
-	// not resume.
+	// not resume, or resumed one and then sent a first message that did not
+	// decrypt with the session's key (Reason key_mismatch).
 	SessionResumeFailed Type = "session.resume_failed"
 
 	// SessionImported: a session entered the cache without a handshake, from
@@ -141,6 +142,7 @@ const (
 	ReasonSessionNotFound   Reason = "session_not_found"   // unknown or expired
 	ReasonUnsupportedCrypto Reason = "unsupported_crypto"  // keyed with a cipher cedar cannot read
 	ReasonSessionKeyMissing Reason = "session_key_missing" // an authenticated session with no key to prove possession
+	ReasonKeyMismatch       Reason = "key_mismatch"        // the peer's first message did not decrypt with the session's key
 
 	// AuthzDenied.
 	ReasonCommandNotFound Reason = "command_not_found" // no handler for the command
@@ -163,6 +165,7 @@ const (
 	ReasonInvalidated Reason = "invalidated" // something invalidated it by id
 	ReasonCleared     Reason = "cleared"     // the whole cache was cleared
 	ReasonReplaced    Reason = "replaced"    // another session was stored under its id
+	ReasonRejected    Reason = "rejected"    // the server closed a connection that resumed it without answering
 )
 
 // Credential is what an identity rests on, as the authentication method

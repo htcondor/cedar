@@ -824,7 +824,7 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 			} else {
 				// Authorized; a failure after that is sending the reply.
 				s.auditAllowed(ctx, peerAddr, authCmd, neg)
-				s.auditHandlerResult(ctx, peerAddr, authCmd, neg, err)
+				s.auditHandlerResult(ctx, st, peerAddr, authCmd, neg, err)
 			}
 			_ = conn.Close()
 			return err
@@ -869,7 +869,7 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 				return nil
 			}
 			c.trace.done(ctx, err, outcome{keepAlive: err == nil && c.keepAlive})
-			s.auditHandlerResult(ctx, peerAddr, realCmd, neg, err)
+			s.auditHandlerResult(ctx, st, peerAddr, realCmd, neg, err)
 			if err != nil {
 				_ = conn.Close()
 				return err
@@ -917,7 +917,7 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 		return nil
 	}
 	c.trace.done(ctx, err, outcome{})
-	s.auditHandlerResult(ctx, peer, cmd, nil, err)
+	s.auditHandlerResult(ctx, st, peer, cmd, nil, err)
 	_ = conn.Close()
 	return err
 }

@@ -116,6 +116,16 @@ type Stream struct {
 	// atomic so a trace hook may read them from another goroutine.
 	bytesSent     atomic.Uint64
 	bytesReceived atomic.Uint64
+
+	// resumeRejected is the OnResumedSessionRejected callback. sentEncrypted
+	// and recvDecrypted record that an encrypted frame went out and that one
+	// from the peer decrypted; firstFrameUndecryptable that the peer's first
+	// failed to. They are atomic because a reader and a writer may run on
+	// separate goroutines.
+	resumeRejected          atomic.Pointer[func()]
+	sentEncrypted           atomic.Bool
+	recvDecrypted           atomic.Bool
+	firstFrameUndecryptable atomic.Bool
 }
 
 // BytesSent returns the bytes this stream has written to its connection:
@@ -316,9 +326,12 @@ func (s *Stream) sendMessageWithEnd(ctx context.Context, data []byte, end byte) 
 
 	// Send complete frame (header + data) in a single write
 	if err := s.writeWithContext(ctx, frame); err != nil {
-		return fmt.Errorf("failed to write frame: %w", err)
+		return fmt.Errorf("failed to write frame: %w", s.checkResumeRejected(err))
 	}
 	s.bytesSent.Add(uint64(len(frame)))
+	if s.gcm != nil && s.encrypted {
+		s.sentEncrypted.Store(true)
+	}
 
 	return nil
 }
@@ -347,7 +360,7 @@ func (s *Stream) ReceiveFrameWithEnd(ctx context.Context) ([]byte, byte, error) 
 	// Read HTCondor-style header (5 bytes)
 	header := make([]byte, NormalHeaderSize)
 	if err := s.readWithContext(ctx, header); err != nil {
-		return nil, 0, fmt.Errorf("failed to read frame header: %w", err)
+		return nil, 0, fmt.Errorf("failed to read frame header: %w", s.checkResumeRejected(err))
 	}
 	// A full header means the peer answered; a later failure is no longer
 	// "the daemon never responded".
@@ -389,7 +402,7 @@ func (s *Stream) ReceiveFrameWithEnd(ctx context.Context) ([]byte, byte, error) 
 	// Read message data
 	messageData := make([]byte, messageLength)
 	if err := s.readWithContext(ctx, messageData); err != nil {
-		return nil, 0, fmt.Errorf("failed to read message data: %w", err)
+		return nil, 0, fmt.Errorf("failed to read message data: %w", s.checkResumeRejected(err))
 	}
 	s.bytesReceived.Add(uint64(messageLength))
 
@@ -1165,11 +1178,18 @@ func (s *Stream) decryptDataWithAAD(data []byte, frameHeader []byte) ([]byte, er
 	// Decrypt data with the constructed IV and AAD (use full 16 bytes for GCM)
 	plaintext, err := s.gcm.Open(nil, iv[:], encryptedData, aad)
 	if err != nil {
+		if s.decryptCounter == 0 {
+			s.firstFrameUndecryptable.Store(true)
+		}
 		return nil, fmt.Errorf("AES-GCM decryption failed: %v", err)
 	}
 
 	// Increment counter only after successful decryption
 	s.decryptCounter++
+	if !s.recvDecrypted.Load() {
+		s.recvDecrypted.Store(true)
+		s.resumeRejected.Store(nil)
+	}
 
 	return plaintext, nil
 }

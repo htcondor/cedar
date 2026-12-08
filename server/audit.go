@@ -7,6 +7,7 @@ import (
 
 	"github.com/htcondor/cedar/audit"
 	"github.com/htcondor/cedar/security"
+	"github.com/htcondor/cedar/stream"
 )
 
 // reasoned attaches an audit reason to why a session may not run a command.
@@ -86,16 +87,27 @@ func (s *Server) auditAllowed(ctx context.Context, peer string, cmd int, neg *se
 }
 
 // auditHandlerResult reports a handler that returned an error. ctx is the
-// connection's context.
-func (s *Server) auditHandlerResult(ctx context.Context, peer string, cmd int, neg *security.SecurityNegotiation, err error) {
+// connection's context; st, if not nil, the connection's stream.
+//
+// A peer's first encrypted message that does not decrypt is not the
+// handler's failure: the peer holds a different key. On a resumed session
+// that is the resumption failing, since resuming proves nothing about the
+// key, and it is reported as such.
+func (s *Server) auditHandlerResult(ctx context.Context, st *stream.Stream, peer string, cmd int, neg *security.SecurityNegotiation, err error) {
 	if err == nil || err == errKeepOpen {
 		return
 	}
-	reason := audit.ReasonHandler
-	if ctx.Err() != nil {
+	typ, reason := audit.CommandFailed, audit.ReasonHandler
+	switch {
+	case ctx.Err() != nil:
 		reason = audit.ReasonCanceled
+	case st != nil && st.FirstFrameUndecryptable():
+		reason = audit.ReasonKeyMismatch
+		if neg != nil && neg.SessionResumed {
+			typ = audit.SessionResumeFailed
+		}
 	}
-	s.auditCommand(ctx, audit.CommandFailed, audit.Failure, reason, peer, cmd, neg, err)
+	s.auditCommand(ctx, typ, audit.Failure, reason, peer, cmd, neg, err)
 }
 
 // auditCommandUnread reports a connection whose opening command integer could

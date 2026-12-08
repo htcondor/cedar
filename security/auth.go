@@ -861,6 +861,7 @@ func (a *Authenticator) clientHandshake(ctx context.Context) (*SecurityNegotiati
 				return nil, err
 			}
 			slog.Info(fmt.Sprintf("🔐 CLIENT: Successfully resumed session %s", redactSessionID(entry.ID())), "destination", "cedar")
+			a.dropIfRejected(entry, cache)
 			return negotiation, nil
 		}
 	}
@@ -2036,6 +2037,7 @@ func (a *Authenticator) storeSession(negotiation *SecurityNegotiation, sessionID
 
 	// Create session entry with client address (for incoming sessions from clients)
 	entry := NewSessionEntry(sessionID, clientAddr, keyInfo, policy, expiration, lease, a.config.SecurityTag)
+	entry.negotiated = true
 
 	// Keep a live session already under this id, as storeClientSession does:
 	// a process that is both client and server holds both kinds of session in
@@ -2135,6 +2137,7 @@ func (a *Authenticator) storeClientSession(negotiation *SecurityNegotiation, dur
 
 	// Create session entry with remote address (using sinful string)
 	entry := NewSessionEntry(negotiation.SessionId, serverAddr, keyInfo, policy, expiration, lease, tag)
+	entry.negotiated = true
 
 	// The server chose the session id. If a live session already has it, keep
 	// that one, as HTCondor's client does: this session is not cached, and the
@@ -2173,6 +2176,29 @@ func resumeNonce() (string, error) {
 		return "", fmt.Errorf("failed to generate resumption nonce: %w", err)
 	}
 	return base64.StdEncoding.EncodeToString(b[:]), nil
+}
+
+// dropIfRejected arranges for a resumed session to leave the cache if the
+// server closes this connection without answering (see
+// stream.ErrResumedSessionRejected). The server's resumption reply is in the
+// clear, so a server that cannot decrypt with the session's key accepts the
+// resumption and only fails on our first message; without this, every later
+// connection would resume the same session and fail the same way. Only a
+// session our own handshake negotiated is dropped: a new handshake replaces
+// it, while one from a claim id, a parent process or minting cannot be
+// replaced, and a transient close would cost it for good. A session the
+// caller named (SecurityConfig.SessionID) never gets here.
+func (a *Authenticator) dropIfRejected(entry *SessionEntry, cache *SessionCache) {
+	if a.stream == nil || !entry.Negotiated() {
+		return
+	}
+	id := entry.ID()
+	a.stream.OnResumedSessionRejected(func() {
+		if cache.invalidate(id, audit.ReasonRejected) {
+			slog.Warn(fmt.Sprintf("🔐 CLIENT: Dropped session %s: the server closed a connection that resumed it without answering",
+				redactSessionID(id)), "destination", "cedar")
+		}
+	})
 }
 
 // resumeSession attempts to resume an existing session
@@ -2280,6 +2306,10 @@ func (a *Authenticator) resumeSession(ctx context.Context, entry *SessionEntry, 
 				Reason:    "session not found on server",
 			}
 		} else if returnCode != "AUTHORIZED" {
+			// The retry on a new connection would resume it again.
+			if !pinned {
+				cache.Invalidate(entry.ID())
+			}
 			return nil, &SessionResumptionError{
 				SessionID: entry.ID(),
 				Reason:    fmt.Sprintf("unexpected return code: %s", returnCode),
