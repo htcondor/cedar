@@ -173,7 +173,9 @@ func TestAuditOpeningCanceled(t *testing.T) {
 			t.Fatal(err)
 		}
 		cancel()
-		<-served
+		if err := <-served; err == nil {
+			t.Error("ServeConn returned nil for a canceled connection")
+		}
 		e := onlyConnEvent(t, log.take(), audit.HandshakeFailed)
 		if e.Reason != audit.ReasonCanceled || !bytes.Equal(e.Opening, []byte{1, 0, 0}) {
 			t.Errorf("Reason %q Opening %q, want canceled and the three bytes sent", e.Reason, e.Opening)
@@ -372,7 +374,9 @@ func TestPending(t *testing.T) {
 		if n := <-released; n != 0 {
 			t.Errorf("Pending() = %d when released, want 0", n)
 		}
-		<-served
+		if err := <-served; err != nil {
+			t.Logf("ServeConn: %v", err)
+		}
 		if n := srv.Pending(); n != 0 {
 			t.Errorf("Pending() = %d after, want 0", n)
 		}
