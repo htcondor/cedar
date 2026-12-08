@@ -2037,9 +2037,22 @@ func (a *Authenticator) storeSession(negotiation *SecurityNegotiation, sessionID
 	// Create session entry with client address (for incoming sessions from clients)
 	entry := NewSessionEntry(sessionID, clientAddr, keyInfo, policy, expiration, lease, a.config.SecurityTag)
 
-	// Store in cache. The id was generated here, so it replaces anything a
-	// peer may have placed under it (see storeClientSession).
-	cache.Store(entry)
+	// Keep a live session already under this id, as storeClientSession does:
+	// a process that is both client and server holds both kinds of session in
+	// one cache, and the id may be one another process's server handed our
+	// client. Replacing that session would give our client the wrong key for
+	// every later resumption with that server. An entry with the same key is
+	// this session's other end, from a connection this process made to
+	// itself. Without the entry, the peer's resumption fails and it
+	// authenticates afresh.
+	if old, stored := cache.storeNew(entry); !stored {
+		if !sameSessionKey(old, entry) {
+			slog.Warn(fmt.Sprintf("🔐 SERVER: Not caching session %s: the id is already in use",
+				redactSessionID(sessionID)), "destination", "cedar")
+			return
+		}
+		cache.Store(entry)
+	}
 	a.sessionExpiry, a.sessionLease = expiration, lease
 
 	slog.Info(fmt.Sprintf("🔐 SERVER: Created and cached session %s (duration: %ds, lease: %ds)",
