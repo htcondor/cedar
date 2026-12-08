@@ -113,6 +113,21 @@ const (
 )
 
 // Reason is a stable code for why. Match on it, never on Event.Err's text.
+//
+// A HandshakeFailed at StageCommand, where nothing about the peer is known
+// yet, separates the ways a connection can fail to open:
+//
+//	no_data   the peer closed (or reset) the connection before sending a byte
+//	protocol  the peer's first bytes are not a CEDAR frame header (an HTTP
+//	          request, a TLS record, an SSH banner), or the frames it sent
+//	          did not hold a command
+//	io        the peer sent a frame header and the connection then failed
+//	          or closed before the command was read
+//	deadline  the handshake deadline closed the connection while the server
+//	          waited, whether for the first byte or for the rest of a frame
+//	canceled  the server's context ended; it takes precedence
+//
+// Event.Opening holds the first bytes the peer sent, for any of them.
 type Reason string
 
 // Reasons. New ones may be added; existing ones keep their meaning.
@@ -121,6 +136,15 @@ const (
 	ReasonIO       Reason = "io"       // the connection failed or closed
 	ReasonCanceled Reason = "canceled" // the connection's context ended
 	ReasonProtocol Reason = "protocol" // the peer sent something malformed or unexpected
+
+	// HandshakeFailed (and SessionResumeFailed or a failed AuthAttempt) at
+	// any stage: the server's handshake deadline closed the connection
+	// before it reached its handler (server.Server.HandshakeDeadline). It
+	// replaces the io or other reason the closed connection then produced.
+	ReasonDeadline Reason = "deadline"
+
+	// HandshakeFailed at StageCommand.
+	ReasonNoData Reason = "no_data" // the peer closed the connection before sending a byte
 
 	// HandshakeFailed at StageNegotiate.
 	ReasonAuthPolicyMismatch       Reason = "auth_policy_mismatch"       // one side requires authentication, the other forbids it
@@ -202,6 +226,13 @@ type Event struct {
 
 	// Stage is how far a failed handshake got.
 	Stage Stage
+
+	// Opening is the first bytes the peer sent on the connection, at most
+	// eight, for a HandshakeFailed at StageCommand; it is empty when the peer
+	// sent nothing, and for every other event. It is the event's own copy.
+	// Like Err, it is what the peer sent: a fingerprint of a client that is
+	// not CEDAR ("GET ", 0x16 0x03 for TLS, "SSH-"), never to be trusted.
+	Opening []byte
 
 	// SessionID is the session's id. Record SessionRef(key, SessionID), not
 	// the id: a peer that knows a session's id can try to resume it.

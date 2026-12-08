@@ -385,7 +385,7 @@ func TestAuditRawCommand(t *testing.T) {
 }
 
 // TestAuditUnreadCommand: a connection closed before it sends a command is
-// reported as a handshake that failed reading it.
+// reported as a handshake that failed reading it, with nothing sent.
 func TestAuditUnreadCommand(t *testing.T) {
 	srv := New(nil)
 	log := &auditLog{}
@@ -394,7 +394,7 @@ func TestAuditUnreadCommand(t *testing.T) {
 	_ = clientConn.Close()
 	_ = srv.ServeConn(context.Background(), serverConn)
 	failed := only(t, log.take(), audit.HandshakeFailed)
-	if failed.Stage != audit.StageCommand || failed.Reason != audit.ReasonIO {
+	if failed.Stage != audit.StageCommand || failed.Reason != audit.ReasonNoData || len(failed.Opening) != 0 {
 		t.Errorf("handshake.failed %+v", failed)
 	}
 }

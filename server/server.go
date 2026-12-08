@@ -209,7 +209,9 @@ type Server struct {
 	// commands on a kept-alive connection. It matches DaemonCore's
 	// SEC_TCP_SESSION_DEADLINE, the deadline C++ sets on a new command socket
 	// while it waits for the command protocol to finish. New() sets it to
-	// DefaultHandshakeDeadline; zero means no deadline.
+	// DefaultHandshakeDeadline; zero means no deadline. A connection it
+	// closes is audited with audit.ReasonDeadline, at whatever stage it got
+	// to.
 	HandshakeDeadline time.Duration
 
 	// MaxPendingConnections caps the connections that have not yet reached
@@ -284,6 +286,11 @@ type Server struct {
 	// When it is nil, SecurityConfig.Audit receives all of these instead.
 	// Leaving both nil adds nothing to a connection. Called from connection
 	// goroutines concurrently; it must be safe for that and must not block.
+	//
+	// Its context carries the connection (ConnFromContext) for every event
+	// about one. A connection whose opening command could not be read is
+	// reported as audit.HandshakeFailed at audit.StageCommand, with the
+	// peer's first bytes in Event.Opening (see audit.ReasonNoData).
 	Audit audit.Hook
 
 	pending atomic.Int64
@@ -703,6 +710,26 @@ func (p *pendingConn) done() error {
 	return p.err
 }
 
+// auditHook returns the hook the security handshake reports this connection
+// to: h, with the reason of each failure the handshake reports after
+// HandshakeDeadline has closed the connection replaced by
+// audit.ReasonDeadline. The security package sees only the I/O error the
+// close caused, and reports that (as audit.ReasonIO, or as whatever the
+// stage makes of an error it does not recognise); the deadline is the
+// server's, and so is the correction. audit.ReasonCanceled is kept, as
+// auditCommandUnread keeps it. Without a deadline it is h.
+func (p *pendingConn) auditHook(h audit.Hook) audit.Hook {
+	if p.timer == nil {
+		return h
+	}
+	return func(ctx context.Context, e audit.Event) {
+		if e.Outcome == audit.Failure && e.Err != nil && e.Reason != audit.ReasonCanceled && p.expired.Load() {
+			e.Reason = audit.ReasonDeadline
+		}
+		h(ctx, e)
+	}
+}
+
 // failed returns err, or ErrHandshakeDeadline wrapping it when the deadline
 // closing the connection is what made the operation fail.
 func (p *pendingConn) failed(err error) error {
@@ -710,6 +737,29 @@ func (p *pendingConn) failed(err error) error {
 		return fmt.Errorf("%w: %w", ErrHandshakeDeadline, err)
 	}
 	return err
+}
+
+// Pending returns how many connections are pending: admitted, and not yet at
+// their handler or closed. These are the connections MaxPendingConnections
+// caps. A connection refused over the cap is counted for the instant it
+// takes to refuse it.
+func (s *Server) Pending() int {
+	return int(s.pending.Load())
+}
+
+// connContextKey is the context key for the connection ServeConn serves.
+type connContextKey struct{}
+
+// ConnFromContext returns the connection a context is about: the conn
+// ServeConn was given (which is what AdmitConnection saw), not any wrapper
+// the server or the security handshake puts around it. ServeConn puts it in
+// the context it hands handlers and in the context of every audit event about
+// the connection, those the server reports and those the security handshake
+// reports through the server's hook. It is not in the context of events the
+// session cache reports through its own hook.
+func ConnFromContext(ctx context.Context) (net.Conn, bool) {
+	c, ok := ctx.Value(connContextKey{}).(net.Conn)
+	return c, ok
 }
 
 // ServeConn handles a single already-accepted connection: it reads the leading
@@ -727,6 +777,7 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 	// per-connection cancellation state.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	ctx = context.WithValue(ctx, connContextKey{}, conn)
 
 	pc, err := s.admit(conn)
 	if err != nil {
@@ -736,7 +787,19 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 	}
 	defer func() { _ = pc.done() }()
 
-	st := stream.NewStream(conn)
+	// With an audit hook, the stream reads the opening command through an
+	// openingConn, which records the peer's first bytes for a failure's
+	// event; it is taken out again once the command is read.
+	var opening *openingConn
+	if s.auditHook() != nil {
+		opening = &openingConn{Conn: conn}
+	}
+	var st *stream.Stream
+	if opening != nil {
+		st = stream.NewStream(opening)
+	} else {
+		st = stream.NewStream(conn)
+	}
 	st.SetPeerAddr(conn.RemoteAddr().String())
 
 	msg := message.NewMessageFromStream(st)
@@ -744,8 +807,17 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 	if err != nil {
 		_ = conn.Close()
 		err = pc.failed(fmt.Errorf("cedar/server: failed to read command: %w", err))
-		s.auditCommandUnread(ctx, conn, err)
+		s.auditCommandUnread(ctx, conn, pc, opening, err)
 		return err
+	}
+	if opening != nil && opening.drained() {
+		// The stream reads conn itself from here on, so nothing after the
+		// command pays for the recording and handlers see conn, as without
+		// a hook. Reading the command consumed at least a frame header and
+		// its eight bytes, more than openingConn reads ahead, so it holds
+		// nothing the stream has yet to read.
+		st.SetConnection(conn)
+		st.SetPeerAddr(conn.RemoteAddr().String())
 	}
 
 	if cmd == commands.DC_AUTHENTICATE {
@@ -761,8 +833,8 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 		// read-only during the handshake. Without this, concurrent handshakes race
 		// on -- and clobber each other's -- ECDH key. (Shared config = data race.)
 		connConfig := *s.SecurityConfig
-		if s.Audit != nil {
-			connConfig.Audit = s.Audit
+		if h := s.auditHook(); h != nil {
+			connConfig.Audit = pc.auditHook(h)
 		}
 		auth := security.NewAuthenticator(&connConfig, st)
 		if s.SecurityConfigForCommand != nil {
