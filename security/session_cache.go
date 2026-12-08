@@ -36,6 +36,7 @@ type SessionEntry struct {
 	tag             string // Security context tag
 	createdAt       time.Time
 	inherited       bool // guarded by mu; true for sessions imported from the parent daemon
+	negotiated      bool // set before the entry is cached; see Negotiated
 }
 
 // NewSessionEntry creates a new session cache entry
@@ -110,6 +111,14 @@ func (s *SessionEntry) IsInherited() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.inherited
+}
+
+// Negotiated reports whether a full handshake in this process, as client or
+// server, created the session, so a new handshake can replace it. Sessions
+// from a claim id, a parent process, minting or a persisted cache cannot be
+// replaced that way.
+func (s *SessionEntry) Negotiated() bool {
+	return s.negotiated
 }
 
 // SetInherited marks this session as imported from the parent daemon.
@@ -420,6 +429,11 @@ func (c *SessionCache) MapCommand(tag, addr, command, sessionID string) {
 
 // Invalidate removes a session from the cache
 func (c *SessionCache) Invalidate(id string) bool {
+	return c.invalidate(id, audit.ReasonInvalidated)
+}
+
+// invalidate removes a session from the cache, reporting its end for reason.
+func (c *SessionCache) invalidate(id string, reason audit.Reason) bool {
 	c.mu.Lock()
 	entry, ok := c.sessions[id]
 	if !ok {
@@ -438,7 +452,7 @@ func (c *SessionCache) Invalidate(id string) bool {
 	h := c.audit
 	c.mu.Unlock()
 
-	reportEnded(h, audit.ReasonInvalidated, []*SessionEntry{entry})
+	reportEnded(h, reason, []*SessionEntry{entry})
 	return true
 }
 
