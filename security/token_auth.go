@@ -1081,20 +1081,11 @@ func simple_scramble(scrambled []byte) []byte {
 // loadSigningKey loads the token signing key for the given key ID
 // This follows HTCondor's getTokenSigningKey pattern from store_cred.cpp
 func (a *Authenticator) loadSigningKey(keyID string, config *SecurityConfig) ([]byte, error) {
-	// Get configuration from authenticator's security config
-	var poolKeyFile, keyDir string
+	poolKeyFile, keyDir := signingKeyLocations(config)
 	var doubleTheKey bool
-	if config != nil {
-		poolKeyFile = config.TokenPoolSigningKeyFile
-		keyDir = config.TokenSigningKeyDir
-	}
 
 	if keyID == "POOL" {
 		// Pool signing key - read from SEC_TOKEN_POOL_SIGNING_KEY_FILE
-		// Check environment variable first, then config
-		if poolKeyFile == "" {
-			poolKeyFile = os.Getenv("SEC_TOKEN_POOL_SIGNING_KEY_FILE")
-		}
 		if poolKeyFile == "" {
 			return nil, fmt.Errorf("pool signing key file not configured (set TokenPoolSigningKeyFile or SEC_TOKEN_POOL_SIGNING_KEY_FILE)")
 		}
@@ -1126,10 +1117,6 @@ func (a *Authenticator) loadSigningKey(keyID string, config *SecurityConfig) ([]
 	}
 
 	// Named signing keys - read from SEC_PASSWORD_DIRECTORY/{keyID}
-	// Check environment variable first, then config
-	if keyDir == "" {
-		keyDir = os.Getenv("SEC_PASSWORD_DIRECTORY")
-	}
 	if keyDir == "" {
 		return nil, fmt.Errorf("signing key directory not configured (set TokenSigningKeyDir or SEC_PASSWORD_DIRECTORY)")
 	}

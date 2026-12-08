@@ -1758,6 +1758,15 @@ func (a *Authenticator) createServerSecurityAd(negotiation *SecurityNegotiation)
 	if a.config.TrustDomain != "" {
 		_ = ad.Set("TrustDomain", a.config.TrustDomain)
 	}
+	ownConfig := a.config
+	if negotiation.ServerConfig != nil {
+		ownConfig = negotiation.ServerConfig
+	}
+	if offersTokenAuth(ownConfig.AuthMethods) {
+		if keys := issuerKeyNames(ownConfig); keys != "" {
+			_ = ad.Set("IssuerKeys", keys)
+		}
+	}
 	if a.config.SessionDuration > 0 {
 		_ = ad.Set("SessionDuration", a.config.SessionDuration)
 	}
