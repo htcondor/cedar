@@ -93,27 +93,31 @@ func TestLogsRedactSharedPortID(t *testing.T) {
 		sendRequest(t, c, int32(commands.SHARED_PORT_CONNECT), secret, "legit-peer", 30, nil)
 	}
 
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		stats := srv.Stats()
-		if stats.Undelivered > 0 && stats.UnknownID > 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("router never reached the undelivered and unknown-id paths (stats: %+v)", stats)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-
-	out := logs.String()
-	for _, msg := range []string{
+	// Wait for the lines themselves: the router counts each outcome before
+	// it logs it, so the counters can move before the log is written.
+	sites := []string{
 		"shared-port request for an unregistered id",
 		"shared-port connection queued",
 		"shared-port connection went unaccepted",
-	} {
-		if !strings.Contains(out, msg) {
-			t.Fatalf("log does not contain %q, so that site was never exercised:\n%s", msg, out)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	var out string
+	for {
+		out = logs.String()
+		missing := ""
+		for _, msg := range sites {
+			if !strings.Contains(out, msg) {
+				missing = msg
+				break
+			}
 		}
+		if missing == "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("log does not contain %q, so that site was never exercised (stats: %+v):\n%s", missing, srv.Stats(), out)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	for _, id := range []string{secret, unregistered} {
 		if strings.Contains(out, id) {
