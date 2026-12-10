@@ -35,6 +35,7 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -485,6 +486,10 @@ type SecurityConfig struct {
 	ServerPid       int
 	SessionDuration int
 	SessionLease    int
+
+	// sessionDurationStated is true when SessionDuration was read from a
+	// peer's ad, so that a stated 0 can be told from an absent value.
+	sessionDurationStated bool
 
 	// Command for this session (what the client intends to do). This is a real
 	// HTCondor command int, which may legitimately be 0 (UPDATE_STARTD_AD). Use
@@ -979,7 +984,6 @@ func (a *Authenticator) performFullAuthentication(ctx context.Context, cache *Se
 	slog.Info(fmt.Sprintf("    %s", postAuthAd.String()), "destination", "cedar")
 
 	// Extract session information from post-auth ClassAd
-	var sessionDuration, sessionLease int
 	if sid, ok := postAuthAd.EvaluateAttrString("Sid"); ok {
 		negotiation.SessionId = sid
 	}
@@ -1015,12 +1019,7 @@ func (a *Authenticator) performFullAuthentication(ctx context.Context, cache *Se
 			}
 		}
 	}
-	if dur, ok := postAuthAd.EvaluateAttrInt("SessionDuration"); ok {
-		sessionDuration = int(dur)
-	}
-	if lease, ok := postAuthAd.EvaluateAttrInt("SessionLease"); ok {
-		sessionLease = int(lease)
-	}
+	sessionDuration, sessionLease, keep := clientSessionLifetime(postAuthAd, negotiation.ServerConfig)
 
 	// Store session on client side (with remote address)
 	// Priority order: PeerName > Stream's peer address
@@ -1028,11 +1027,81 @@ func (a *Authenticator) performFullAuthentication(ctx context.Context, cache *Se
 	if serverAddr == "" && a.stream != nil {
 		serverAddr = a.stream.GetPeerAddr()
 	}
-	if negotiation.SessionId != "" && serverAddr != "" {
+	if negotiation.SessionId != "" && serverAddr != "" && keep {
 		a.storeClientSession(negotiation, sessionDuration, sessionLease, cache)
 	}
 
 	return negotiation, nil
+}
+
+// clientSessionLifetime is how long a client keeps the session a handshake
+// made, as the server set it: duration and lease in seconds, 0 for the
+// client's defaults, and whether to keep it at all.
+//
+// A cedar server states them after authenticating (postAuth); an HTCondor
+// server only in its first reply (server), where the duration is the shorter
+// of its own and the client's. A session the server gave no time is not kept:
+// the server drops it before it could be resumed.
+func clientSessionLifetime(postAuth *classad.ClassAd, server *SecurityConfig) (duration, lease int, keep bool) {
+	stated := false
+	if d, ok := sessionSeconds(postAuth, "SessionDuration"); ok {
+		duration, stated = d, true
+	} else if server != nil && server.sessionDurationStated {
+		duration, stated = server.SessionDuration, true
+	}
+	if l, ok := sessionSeconds(postAuth, "SessionLease"); ok {
+		lease = l
+	} else if server != nil && server.SessionLease > 0 {
+		lease = server.SessionLease
+	}
+	if stated && duration <= 0 {
+		return 0, 0, false
+	}
+	return duration, lease, true
+}
+
+// Session lifetimes a client asks for when SecurityConfig leaves them unset:
+// HTCondor's defaults.
+const (
+	defaultDaemonSessionDuration = 86400 // a day
+	defaultToolSessionDuration   = 60    // a minute, for TOOL and SUBMIT
+	defaultSessionLease          = 3600  // an hour unused
+)
+
+// requestedSessionDuration is the duration a client asks for: SessionDuration,
+// else HTCondor's default for the subsystem.
+func (c *SecurityConfig) requestedSessionDuration() int {
+	if c.SessionDuration > 0 {
+		return c.SessionDuration
+	}
+	switch strings.ToUpper(c.Subsystem) {
+	case "TOOL", "SUBMIT":
+		return defaultToolSessionDuration
+	}
+	return defaultDaemonSessionDuration
+}
+
+// requestedSessionLease is the lease a client asks for: SessionLease, else
+// HTCondor's default.
+func (c *SecurityConfig) requestedSessionLease() int {
+	if c.SessionLease > 0 {
+		return c.SessionLease
+	}
+	return defaultSessionLease
+}
+
+// sessionSeconds reads a session duration or lease from ad: an integer, or a
+// string holding one, which is how HTCondor writes SessionDuration.
+func sessionSeconds(ad *classad.ClassAd, name string) (int, bool) {
+	if v, ok := ad.EvaluateAttrInt(name); ok {
+		return int(v), true
+	}
+	if s, ok := ad.EvaluateAttrString(name); ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(s)); err == nil {
+			return n, true
+		}
+	}
+	return 0, false
 }
 
 // handleSessionResumption handles a session resumption request from the client
@@ -1534,12 +1603,12 @@ func (a *Authenticator) createClientSecurityAd() *classad.ClassAd {
 	if a.config.ServerPid > 0 {
 		_ = ad.Set("ServerPid", a.config.ServerPid)
 	}
-	if a.config.SessionDuration > 0 {
-		_ = ad.Set("SessionDuration", a.config.SessionDuration)
-	}
-	if a.config.SessionLease > 0 {
-		_ = ad.Set("SessionLease", a.config.SessionLease)
-	}
+	// Always stated: an HTCondor server takes the shorter of its duration
+	// and the client's, and counts a missing one as 0, which ends the
+	// session at its next sweep of the cache. The duration is a string, as
+	// HTCondor writes it; the lease an integer.
+	_ = ad.Set("SessionDuration", strconv.Itoa(a.config.requestedSessionDuration()))
+	_ = ad.Set("SessionLease", a.config.requestedSessionLease())
 	if a.config.ECDHPublicKey != "" {
 		_ = ad.Set("ECDHPublicKey", a.config.ECDHPublicKey)
 	}
@@ -1646,11 +1715,12 @@ func (a *Authenticator) parseServerSecurityAd(ad *classad.ClassAd) *SecurityConf
 	if domain, ok := ad.EvaluateAttrString("TrustDomain"); ok {
 		config.TrustDomain = domain
 	}
-	if duration, ok := ad.EvaluateAttrInt("SessionDuration"); ok {
-		config.SessionDuration = int(duration)
+	if duration, ok := sessionSeconds(ad, "SessionDuration"); ok {
+		config.SessionDuration = duration
+		config.sessionDurationStated = true
 	}
-	if lease, ok := ad.EvaluateAttrInt("SessionLease"); ok {
-		config.SessionLease = int(lease)
+	if lease, ok := sessionSeconds(ad, "SessionLease"); ok {
+		config.SessionLease = lease
 	}
 	if key, ok := ad.EvaluateAttrString("ECDHPublicKey"); ok {
 		config.ECDHPublicKey = key
@@ -1769,7 +1839,8 @@ func (a *Authenticator) createServerSecurityAd(negotiation *SecurityNegotiation)
 		}
 	}
 	if a.config.SessionDuration > 0 {
-		_ = ad.Set("SessionDuration", a.config.SessionDuration)
+		// A string, as HTCondor writes it and an HTCondor client reads it.
+		_ = ad.Set("SessionDuration", strconv.Itoa(a.config.SessionDuration))
 	}
 	if a.config.SessionLease > 0 {
 		_ = ad.Set("SessionLease", a.config.SessionLease)
