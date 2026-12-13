@@ -612,11 +612,15 @@ func dialBrokerAuthOnce(ctx context.Context, brokerAddr, clientName string, sec 
 
 	cfg := brokerConfig(sec, brokerAddr, command)
 	auth := security.NewAuthenticator(cfg, s)
+	// Keep the broker's handshake messages small, as client.ClientConfig's
+	// PreAuthMessageLimit does by default.
+	s.SetMessageLimit(stream.DefaultPreAuthMessageLimit)
 	neg, err := auth.ClientHandshake(ctx)
 	if err != nil {
 		_ = s.GetConnection().Close()
 		return nil, nil, fmt.Errorf("ccb: authenticating to broker %s: %w", brokerAddr, err)
 	}
+	s.SetMessageLimit(0)
 	return s, neg, nil
 }
 

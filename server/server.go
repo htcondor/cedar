@@ -240,6 +240,36 @@ type Server struct {
 	// It runs on the accept path, so it must be quick and must not block.
 	AdmitConnection func(conn net.Conn) (release func(), err error)
 
+	// PreAuthMessageLimit caps each message a connection sends while it is
+	// pending -- the command and, for an authenticated command, every
+	// message of the security handshake -- as stream.Stream.SetMessageLimit
+	// does. A connection that sends a larger message is closed, and audited
+	// with audit.ReasonMessageTooLarge. The limit is lifted when the
+	// connection reaches its handler; a handler that wants one sets it on
+	// Conn.Stream. New() sets it to stream.DefaultPreAuthMessageLimit; zero
+	// or less means no limit beyond the per-frame stream.MaxMessageSize. It
+	// changes nothing on the wire.
+	PreAuthMessageLimit int
+
+	// ReceiveBudget, if set, supplies the budget a pending connection's
+	// stream reserves its receive buffers from (see stream.ReceiveBudget), so
+	// a program can bound the memory held by connections that have not yet
+	// reached a handler -- most of them unauthenticated -- and refuse or slow
+	// new connections as it nears a limit. ServeConn calls it once per
+	// connection, after AdmitConnection admits it, with the same conn, so the
+	// budget returned may be the connection's own (to account per source, for
+	// instance) or one shared by all; nil means none for this connection.
+	//
+	// A refusal from the budget fails the read: the connection is closed and
+	// audited with audit.ReasonBufferRefused. Whatever the connection still
+	// holds is released when it leaves the pending phase -- it reached its
+	// handler, or it failed, ran out of HandshakeDeadline or panicked first --
+	// and the budget is detached from its stream then, so handlers read
+	// without it.
+	//
+	// It runs on the accept path, so it must be quick and must not block.
+	ReceiveBudget func(conn net.Conn) stream.ReceiveBudget
+
 	// TraceCommand, if set, is called for each command the server dispatches,
 	// so the embedder can record it as a span: once the handshake has
 	// established the session (authenticated commands) or the command integer
@@ -329,6 +359,7 @@ func New(secConfig *security.SecurityConfig) *Server {
 
 		HandshakeDeadline:     DefaultHandshakeDeadline,
 		MaxPendingConnections: DefaultMaxPendingConnections,
+		PreAuthMessageLimit:   stream.DefaultPreAuthMessageLimit,
 	}
 	if secConfig != nil {
 		secConfig.PostAuthPolicy = s.postAuthPolicy
@@ -665,6 +696,20 @@ type pendingConn struct {
 	expired atomic.Bool
 	once    sync.Once
 	err     error
+
+	// stream is the connection's stream once ServeConn has made it (see
+	// bound): done lifts its pending-phase limit and budget.
+	stream *stream.Stream
+}
+
+// bound gives a pending connection's stream its pending-phase message limit
+// and receive budget, which done takes off again.
+func (p *pendingConn) bound(conn net.Conn, st *stream.Stream) {
+	p.stream = st
+	st.SetMessageLimit(p.s.PreAuthMessageLimit)
+	if p.s.ReceiveBudget != nil {
+		st.SetReceiveBudget(p.s.ReceiveBudget(conn))
+	}
 }
 
 // admit counts conn as pending and arms its deadline. It returns
@@ -694,11 +739,17 @@ func (s *Server) admit(conn net.Conn) (*pendingConn, error) {
 	return p, nil
 }
 
-// done ends the pending phase: it releases the slot and disarms the deadline.
+// done ends the pending phase: it lifts the stream's message limit and
+// releases its receive budget, releases the slot and disarms the deadline.
 // It returns ErrHandshakeDeadline if the deadline already closed the
 // connection. Calls after the first return the first's result.
 func (p *pendingConn) done() error {
 	p.once.Do(func() {
+		if p.stream != nil {
+			// Releases whatever the stream still holds against the budget.
+			p.stream.SetReceiveBudget(nil)
+			p.stream.SetMessageLimit(0)
+		}
 		p.s.pending.Add(-1)
 		if p.release != nil {
 			p.release()
@@ -801,6 +852,7 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 		st = stream.NewStream(conn)
 	}
 	st.SetPeerAddr(conn.RemoteAddr().String())
+	pc.bound(conn, st)
 
 	msg := message.NewMessageFromStream(st)
 	cmd, err := msg.GetInt(ctx)

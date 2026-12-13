@@ -126,6 +126,8 @@ const (
 //	deadline  the handshake deadline closed the connection while the server
 //	          waited, whether for the first byte or for the rest of a frame
 //	canceled  the server's context ended; it takes precedence
+//	message_too_large, buffer_refused
+//	          as at any other stage, below
 //
 // Event.Opening holds the first bytes the peer sent, for any of them.
 type Reason string
@@ -142,6 +144,11 @@ const (
 	// before it reached its handler (server.Server.HandshakeDeadline). It
 	// replaces the io or other reason the closed connection then produced.
 	ReasonDeadline Reason = "deadline"
+
+	// HandshakeFailed at any stage, on the server, from the limits it puts
+	// on a connection before it reaches its handler.
+	ReasonMessageTooLarge Reason = "message_too_large" // the peer sent a message over the limit (server.Server.PreAuthMessageLimit)
+	ReasonBufferRefused   Reason = "buffer_refused"    // the receive budget refused a buffer (server.Server.ReceiveBudget)
 
 	// HandshakeFailed at StageCommand.
 	ReasonNoData Reason = "no_data" // the peer closed the connection before sending a byte

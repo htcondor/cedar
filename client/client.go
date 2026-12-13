@@ -89,6 +89,14 @@ type ClientConfig struct {
 	// (Enable=false) to turn keepalives off.
 	KeepAlive *stream.KeepAliveConfig
 
+	// PreAuthMessageLimit caps each message the daemon sends while the
+	// security handshake is under way, as stream.Stream.SetMessageLimit
+	// does; the limit is lifted once the handshake completes. Zero means
+	// stream.DefaultPreAuthMessageLimit; a negative value means no limit
+	// beyond the per-frame stream.MaxMessageSize. It has no effect without
+	// Security, when there is no handshake, and changes nothing on the wire.
+	PreAuthMessageLimit int
+
 	// DialControl, if set, is installed as net.Dialer.Control on every outbound
 	// TCP connection Connect makes: the direct dial to the daemon, the dial to
 	// a shared-port server, and the dials to CCB brokers. It is called after
@@ -127,6 +135,18 @@ func (c *ClientConfig) keepAliveConfig() stream.KeepAliveConfig {
 		return *c.KeepAlive
 	}
 	return stream.DefaultKeepAliveConfig()
+}
+
+// preAuthMessageLimit returns the message limit for the handshake, as
+// SetMessageLimit takes it.
+func (c *ClientConfig) preAuthMessageLimit() int {
+	switch {
+	case c.PreAuthMessageLimit == 0:
+		return stream.DefaultPreAuthMessageLimit
+	case c.PreAuthMessageLimit < 0:
+		return 0
+	}
+	return c.PreAuthMessageLimit
 }
 
 // DefaultDialerFallbackDelay is the IPv6→IPv4 happy-eyeballs
@@ -345,6 +365,7 @@ func connectAndAuthenticate(ctx context.Context, config *ClientConfig) (*HTCondo
 		// Perform authentication handshake
 		if config.Security != nil {
 			auth := security.NewAuthenticator(config.Security, client.stream)
+			client.stream.SetMessageLimit(config.preAuthMessageLimit())
 			negotiation, err := auth.ClientHandshake(ctx)
 
 			// Check if this is a session resumption error
@@ -373,6 +394,7 @@ func connectAndAuthenticate(ctx context.Context, config *ClientConfig) (*HTCondo
 
 			// Store negotiation information in the client
 			client.negotiation = negotiation
+			client.stream.SetMessageLimit(0)
 		}
 
 		// Success!
