@@ -486,7 +486,12 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 // beyond the frame carrying the end-of-message flag, so consuming every field
 // of this one-frame request leaves the connection positioned exactly there.
 func readConnectRequest(ctx context.Context, conn net.Conn) (id, clientName string, err error) {
-	msg := message.NewMessageFromStream(stream.NewStream(conn))
+	st := stream.NewStream(conn)
+	// The request comes before any handshake. At its largest, maxMoreArgs
+	// strings of maxStringField bytes, it is about 100 KiB, inside the
+	// pre-handshake limit.
+	st.SetMessageLimit(stream.DefaultPreAuthMessageLimit)
+	msg := message.NewMessageFromStream(st)
 
 	cmd, err := msg.GetInt32(ctx)
 	if err != nil {

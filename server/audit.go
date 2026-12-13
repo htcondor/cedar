@@ -128,6 +128,17 @@ func (s *Server) auditCommandUnread(ctx context.Context, conn net.Conn, pc *pend
 		reason = audit.ReasonIO
 	default:
 		reason = opening.reason()
+		// A peer that opens with what reads as a CEDAR frame, but one over
+		// the pending-phase limit or one the receive budget refused, is
+		// reported as that rather than as not speaking CEDAR.
+		if cedarFrameStart(opening.opening()) {
+			switch {
+			case errors.Is(err, stream.ErrMessageTooLarge):
+				reason = audit.ReasonMessageTooLarge
+			case errors.Is(err, stream.ErrBufferRefused):
+				reason = audit.ReasonBufferRefused
+			}
+		}
 	}
 	e := audit.Event{
 		Type:      audit.HandshakeFailed,

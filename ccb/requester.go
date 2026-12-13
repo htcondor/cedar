@@ -470,6 +470,7 @@ func acceptReversed(ctx context.Context, ln net.Listener, connectID string) (net
 		// shared-port or tunneled listener.
 		_ = conn.SetReadDeadline(time.Now().Add(reverseConnectHelloTimeout))
 		s := stream.NewStream(conn)
+		s.SetMessageLimit(stream.DefaultPreAuthMessageLimit) // any peer may connect here
 		helloAd, err := readReverseConnect(ctx, s)
 		if err != nil {
 			_ = conn.Close()
@@ -612,11 +613,15 @@ func dialBrokerAuthOnce(ctx context.Context, brokerAddr, clientName string, sec 
 
 	cfg := brokerConfig(sec, brokerAddr, command)
 	auth := security.NewAuthenticator(cfg, s)
+	// Keep the broker's handshake messages small, as client.ClientConfig's
+	// PreAuthMessageLimit does by default.
+	s.SetMessageLimit(stream.DefaultPreAuthMessageLimit)
 	neg, err := auth.ClientHandshake(ctx)
 	if err != nil {
 		_ = s.GetConnection().Close()
 		return nil, nil, fmt.Errorf("ccb: authenticating to broker %s: %w", brokerAddr, err)
 	}
+	s.SetMessageLimit(0)
 	return s, neg, nil
 }
 

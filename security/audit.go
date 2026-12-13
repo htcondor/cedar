@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/htcondor/cedar/audit"
+	"github.com/htcondor/cedar/stream"
 )
 
 // reasonError gives an error an audit reason. It reads, and unwraps, as the
@@ -33,6 +34,10 @@ func withReason(reason audit.Reason, err error) error {
 // auditReason classifies err, from a handshake that reached stage: the reason
 // attached with withReason, else what the error and stage imply.
 func auditReason(ctx context.Context, err error, stage audit.Stage) audit.Reason {
+	// A limit the stream enforced is the cause whatever the stage made of it.
+	if r, ok := streamLimitReason(err); ok {
+		return r
+	}
 	var re *reasonError
 	if errors.As(err, &re) {
 		return re.reason
@@ -50,6 +55,18 @@ func auditReason(ctx context.Context, err error, stage audit.Stage) audit.Reason
 		return audit.ReasonKeyExchange
 	}
 	return audit.ReasonProtocol
+}
+
+// streamLimitReason returns the reason for err if it is the stream refusing a
+// message over its limit or a buffer its receive budget refused.
+func streamLimitReason(err error) (audit.Reason, bool) {
+	switch {
+	case errors.Is(err, stream.ErrMessageTooLarge):
+		return audit.ReasonMessageTooLarge, true
+	case errors.Is(err, stream.ErrBufferRefused):
+		return audit.ReasonBufferRefused, true
+	}
+	return "", false
 }
 
 // isIOError reports whether err is the connection failing rather than the
