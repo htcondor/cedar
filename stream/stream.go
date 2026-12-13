@@ -28,6 +28,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -126,6 +127,143 @@ type Stream struct {
 	sentEncrypted           atomic.Bool
 	recvDecrypted           atomic.Bool
 	firstFrameUndecryptable atomic.Bool
+
+	// messageLimit caps one incoming message: the frame bodies from the first
+	// frame through the one carrying the end-of-message flag. Zero means only
+	// the per-frame MaxMessageSize applies. messageBytes counts the bodies of
+	// the current message read so far.
+	messageLimit int
+	messageBytes int
+
+	// largestFrame is the largest frame body received in full; see
+	// readFrameBody.
+	largestFrame int
+
+	// budget, if set, is asked before every receive buffer is allocated (see
+	// ReceiveBudget). held counts what the current message holds against it,
+	// or would if there were one; it is atomic so BufferedBytes may be read
+	// from another goroutine.
+	budget ReceiveBudget
+	held   atomic.Int64
+}
+
+// ReceiveBudget accounts for the memory a Stream allocates to receive
+// messages, so a program can bound what its connections hold and refuse or
+// slow down new work near a limit.
+//
+// A stream calls Reserve before it allocates or grows a buffer for incoming
+// frame data, with the size of the allocation. The reservation is held until
+// the message the frame belongs to is complete -- the frame carrying the
+// end-of-message flag has been returned to the reader -- or until a read
+// fails, and is then returned with Release. SetReceiveBudget also releases
+// what the stream holds against the budget it replaces.
+//
+// Holding a message's frames until it ends matches a reader that keeps them
+// until then, as the security handshake's readers do; one that consumes a
+// long message as it arrives (a query's results are one message) holds less
+// than is reserved for it. The server package attaches a budget only while a
+// connection is pending, when its messages are bounded by the pre-handshake
+// message limit (see server.Server.ReceiveBudget).
+//
+// A non-nil error from Reserve fails the read: the stream releases what it
+// holds and returns an error that wraps both ErrBufferRefused and the budget's
+// error. The stream is then not usable for further reads.
+//
+// Reserve and Release are called from the goroutine reading the stream; a
+// budget shared between streams must be safe for concurrent use. Neither may
+// block for long, since the stream's read waits on them.
+type ReceiveBudget interface {
+	Reserve(n int) error
+	Release(n int)
+}
+
+// ErrMessageTooLarge is wrapped by the error a read returns for a frame or
+// message larger than the stream accepts: a frame over MaxMessageSize, a
+// message over the stream's message limit (SetMessageLimit), or a reassembled
+// message over MaxTotalMessageSize.
+var ErrMessageTooLarge = errors.New("message too large")
+
+// ErrBufferRefused is wrapped by the error a read returns when the stream's
+// ReceiveBudget refused a buffer.
+var ErrBufferRefused = errors.New("receive buffer refused")
+
+// DefaultPreAuthMessageLimit is the message limit the server and client
+// packages apply to a connection until its security handshake is complete.
+// The handshake's messages -- the DC_AUTHENTICATE ClassAds, key exchange, and
+// the authentication methods' exchanges, of which an SSL certificate chain is
+// the largest -- are a few kilobytes to a few tens of kilobytes; this leaves
+// room for a long certificate chain or a large token.
+const DefaultPreAuthMessageLimit = 256 * 1024
+
+// SetMessageLimit caps the size of one incoming message: the sum of the
+// frame bodies, as they are on the wire, from its first frame through the one
+// carrying the end-of-message flag. A frame that would take the message past
+// it fails the read before its body is read, with an error wrapping
+// ErrMessageTooLarge. Zero (the default) removes the cap, leaving the
+// per-frame MaxMessageSize. It applies from the next frame read; the bytes
+// of a message already being read count towards it.
+//
+// The server and client packages use it to keep messages small until a
+// connection's security handshake is complete (DefaultPreAuthMessageLimit).
+// It must not be called concurrently with a read.
+func (s *Stream) SetMessageLimit(n int) {
+	if n < 0 {
+		n = 0
+	}
+	s.messageLimit = n
+}
+
+// MessageLimit returns the limit SetMessageLimit set, or 0 for none.
+func (s *Stream) MessageLimit() int { return s.messageLimit }
+
+// SetReceiveBudget sets the budget the stream reserves its receive buffers
+// from, or with nil stops reserving. Whatever the stream holds against the
+// budget it replaces is released to that budget first. It must not be called
+// concurrently with a read.
+func (s *Stream) SetReceiveBudget(b ReceiveBudget) {
+	s.releaseHeld()
+	s.budget = b
+}
+
+// BufferedBytes returns how many bytes of receive buffers the stream counts
+// against the message it is reading: the buffers of the frames read since the
+// last complete message (or since SetReceiveBudget), at their allocated size,
+// as ReceiveBudget describes. It is what the stream has reserved from its
+// budget, if it has one. Safe to call from any goroutine.
+func (s *Stream) BufferedBytes() int { return int(s.held.Load()) }
+
+// reserve accounts for a receive buffer of n bytes about to be allocated.
+func (s *Stream) reserve(n int) error {
+	if s.budget != nil {
+		if err := s.budget.Reserve(n); err != nil {
+			return fmt.Errorf("%w: %w", ErrBufferRefused, err)
+		}
+	}
+	s.held.Add(int64(n))
+	return nil
+}
+
+// unreserve returns n bytes of the current message's buffers that the stream
+// no longer holds.
+func (s *Stream) unreserve(n int) {
+	s.held.Add(-int64(n))
+	if s.budget != nil {
+		s.budget.Release(n)
+	}
+}
+
+// releaseHeld returns everything the current message holds.
+func (s *Stream) releaseHeld() {
+	if n := s.held.Swap(0); n > 0 && s.budget != nil {
+		s.budget.Release(int(n))
+	}
+}
+
+// endMessage resets the per-message accounting once a message is complete or
+// its read has failed.
+func (s *Stream) endMessage() {
+	s.messageBytes = 0
+	s.releaseHeld()
 }
 
 // BytesSent returns the bytes this stream has written to its connection:
@@ -357,9 +495,66 @@ func (s *Stream) ReceiveFrame(ctx context.Context) ([]byte, error) {
 
 // ReceiveFrameWithEnd receives a message and returns both data and end flag
 func (s *Stream) ReceiveFrameWithEnd(ctx context.Context) ([]byte, byte, error) {
+	data, endFlag, err := s.receiveFrame(ctx)
+	if err != nil || endFlag != EndFlagPartial {
+		// The message is complete, or its read failed and the stream with it.
+		s.endMessage()
+	}
+	return data, endFlag, err
+}
+
+// initialFrameBuffer is how much of a frame's buffer is allocated before any
+// of its body has arrived, unless the peer has already sent a larger frame in
+// full (see readFrameBody).
+const initialFrameBuffer = 32 * 1024
+
+// readFrameBody reads a frame body of n bytes, growing its buffer as the bytes
+// arrive rather than allocating all n up front, and reserving each buffer
+// from the stream's budget before allocating it.
+//
+// The buffer starts at the larger of initialFrameBuffer and the largest frame
+// this stream has received in full, and doubles each time it fills, so a
+// frame's buffer stays within twice what the peer has sent of it (three times
+// while the old buffer is copied into the new), or within what it has sent
+// before, whatever length its header declares. Starting from the
+// largest frame seen means a stream carrying a run of large frames, a bulk
+// transfer, allocates each at its full size at once, as it would without
+// the growth, after the first.
+func (s *Stream) readFrameBody(ctx context.Context, n int) ([]byte, error) {
+	size := min(n, max(initialFrameBuffer, s.largestFrame))
+	if err := s.reserve(size); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, size)
+	got := 0
+	for {
+		if err := s.readWithContext(ctx, buf[got:]); err != nil {
+			return nil, fmt.Errorf("failed to read message data: %w", s.checkResumeRejected(err))
+		}
+		s.bytesReceived.Add(uint64(len(buf) - got))
+		got = len(buf)
+		if got == n {
+			s.largestFrame = max(s.largestFrame, n)
+			return buf, nil
+		}
+		next := min(2*len(buf), n)
+		if err := s.reserve(next); err != nil {
+			return nil, err
+		}
+		grown := make([]byte, next)
+		copy(grown, buf)
+		buf = grown
+		// The smaller buffer is garbage now; stop holding it.
+		s.unreserve(got)
+	}
+}
+
+// receiveFrame is ReceiveFrameWithEnd without the per-message bookkeeping
+// that follows a frame.
+func (s *Stream) receiveFrame(ctx context.Context) ([]byte, byte, error) {
 	// Read HTCondor-style header (5 bytes)
-	header := make([]byte, NormalHeaderSize)
-	if err := s.readWithContext(ctx, header); err != nil {
+	var header [NormalHeaderSize]byte
+	if err := s.readWithContext(ctx, header[:]); err != nil {
 		return nil, 0, fmt.Errorf("failed to read frame header: %w", s.checkResumeRejected(err))
 	}
 	// A full header means the peer answered; a later failure is no longer
@@ -373,7 +568,10 @@ func (s *Stream) ReceiveFrameWithEnd(ctx context.Context) ([]byte, byte, error) 
 
 	// Validate message size
 	if messageLength > MaxMessageSize {
-		return nil, 0, fmt.Errorf("message too large: %d bytes (max %d)", messageLength, MaxMessageSize)
+		return nil, 0, fmt.Errorf("%w: %d bytes (max %d)", ErrMessageTooLarge, messageLength, MaxMessageSize)
+	}
+	if s.messageLimit > 0 && s.messageBytes+int(messageLength) > s.messageLimit {
+		return nil, 0, fmt.Errorf("%w: %d bytes exceeds the stream's limit of %d", ErrMessageTooLarge, s.messageBytes+int(messageLength), s.messageLimit)
 	}
 
 	// Validate end flag (HTCondor uses values 0-10)
@@ -393,18 +591,18 @@ func (s *Stream) ReceiveFrameWithEnd(ctx context.Context) ([]byte, byte, error) 
 		}
 		// Track header for AAD digest calculation
 		if s.recvDigest != nil && s.finalRecvDigest == nil {
-			s.recvDigest.Write(header)
+			s.recvDigest.Write(header[:])
 			s.recvDigestWritten = true
 		}
 		return []byte{}, endFlag, nil
 	}
 
 	// Read message data
-	messageData := make([]byte, messageLength)
-	if err := s.readWithContext(ctx, messageData); err != nil {
-		return nil, 0, fmt.Errorf("failed to read message data: %w", s.checkResumeRejected(err))
+	messageData, err := s.readFrameBody(ctx, int(messageLength))
+	if err != nil {
+		return nil, 0, err
 	}
-	s.bytesReceived.Add(uint64(messageLength))
+	s.messageBytes += int(messageLength)
 
 	// Decrypt data if encryption is enabled using AAD. The condition mirrors
 	// sendMessageWithEnd's, so a frame the sender wrote in the clear with a key
@@ -412,7 +610,7 @@ func (s *Stream) ReceiveFrameWithEnd(ctx context.Context) ([]byte, byte, error) 
 	// re-checks the same state, so this is the readable guard, not the load-bearing one.
 	var clearData []byte
 	if s.gcm != nil && s.encrypted {
-		decryptedData, err := s.decryptDataWithAAD(messageData, header)
+		decryptedData, err := s.decryptDataWithAAD(messageData, header[:])
 		if err != nil {
 			return nil, 0, fmt.Errorf("failed to decrypt message: %w", err)
 		}
@@ -423,7 +621,7 @@ func (s *Stream) ReceiveFrameWithEnd(ctx context.Context) ([]byte, byte, error) 
 
 	// Track cleartext data for AAD digest calculation AFTER decryption
 	if s.recvDigest != nil && s.finalRecvDigest == nil {
-		s.recvDigest.Write(header)
+		s.recvDigest.Write(header[:])
 		s.recvDigest.Write(clearData)
 		s.recvDigestWritten = true
 	}
@@ -629,7 +827,8 @@ func (s *Stream) readNextFrame(ctx context.Context) error {
 		}
 
 		if len(s.receiveBuffer)+len(frameData) > MaxTotalMessageSize {
-			return fmt.Errorf("message too large: reassembly exceeds %d bytes", MaxTotalMessageSize)
+			s.endMessage()
+			return fmt.Errorf("%w: reassembly exceeds %d bytes", ErrMessageTooLarge, MaxTotalMessageSize)
 		}
 
 		// Append frame data to receive buffer
@@ -657,7 +856,8 @@ func (s *Stream) ReceiveCompleteMessage(ctx context.Context) ([]byte, error) {
 		// Append this frame's data to the complete message, bounding what a
 		// peer that never sets the end flag can make us accumulate.
 		if len(completeMessage)+len(frameData) > MaxTotalMessageSize {
-			return nil, fmt.Errorf("message too large: reassembly exceeds %d bytes", MaxTotalMessageSize)
+			s.endMessage()
+			return nil, fmt.Errorf("%w: reassembly exceeds %d bytes", ErrMessageTooLarge, MaxTotalMessageSize)
 		}
 		completeMessage = append(completeMessage, frameData...)
 
