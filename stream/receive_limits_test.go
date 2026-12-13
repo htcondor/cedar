@@ -323,3 +323,18 @@ func TestBudgetDetachAndRefusal(t *testing.T) {
 		}
 	})
 }
+
+// A frame cut off part-way through its body is an unexpected EOF, wherever
+// the cut falls relative to the buffer's growth.
+func TestTruncatedFrameBodyIsUnexpectedEOF(t *testing.T) {
+	a, b := net.Pipe()
+	s := NewStream(b)
+	errc := feed(a, frameHeader(EndFlagComplete, 2*initialFrameBuffer), make([]byte, initialFrameBuffer))
+	_, err := s.ReceiveFrame(context.Background())
+	if werr := <-errc; werr != nil {
+		t.Fatalf("feeding the truncated frame: %v", werr)
+	}
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("truncated frame body: err = %v, want io.ErrUnexpectedEOF", err)
+	}
+}

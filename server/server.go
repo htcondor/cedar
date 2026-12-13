@@ -252,7 +252,7 @@ type Server struct {
 	PreAuthMessageLimit int
 
 	// ReceiveBudget, if set, supplies the budget a pending connection's
-	// stream reserves its receive buffers from (see stream.ReceiveBudget), so
+	// stream reserves its frame buffers from (see stream.ReceiveBudget), so
 	// a program can bound the memory held by connections that have not yet
 	// reached a handler -- most of them unauthenticated -- and refuse or slow
 	// new connections as it nears a limit. ServeConn calls it once per
@@ -409,7 +409,9 @@ func (s *Server) Handle(command int, fn HandlerFunc, perms ...string) {
 }
 
 // HandleRaw registers a handler for a raw (un-authenticated) command. The
-// command integer arrives with no preceding DC_AUTHENTICATE.
+// command integer arrives with no preceding DC_AUTHENTICATE. The handler's
+// stream keeps the pre-handshake message limit (PreAuthMessageLimit); a
+// handler that expects larger messages lifts it with Stream.SetMessageLimit.
 func (s *Server) HandleRaw(command int, fn HandlerFunc) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1026,6 +1028,9 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 		_ = conn.Close()
 		return err
 	}
+	// The rest of the opening message is still the unauthenticated peer's,
+	// so a raw handler keeps the pre-handshake limit; it may lift it.
+	st.SetMessageLimit(s.PreAuthMessageLimit)
 	s.auditAllowed(ctx, peer, cmd, nil)
 	hctx, tr := s.startTrace(ctx, st, TracedCommand{Command: cmd, Peer: peer, Raw: true})
 	c := &Conn{

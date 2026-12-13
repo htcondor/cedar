@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -367,5 +368,60 @@ func TestReceiveBudgetReleasedOnPanic(t *testing.T) {
 	}
 	if n := srv.Pending(); n != 0 {
 		t.Errorf("Pending() = %d after the panic, want 0", n)
+	}
+}
+
+// A raw command's opening message is the unauthenticated peer's: the rest of
+// it, read by the handler, stays under the pre-handshake limit.
+func TestRawHandlerKeepsPreAuthLimit(t *testing.T) {
+	const rawCmd = 60126
+	const frames = 3 // the rest of the opening message, in 1 MiB frames
+
+	srv := New(nil)
+	got := make(chan error, 1)
+	srv.HandleRaw(rawCmd, func(ctx context.Context, c *Conn) error {
+		for {
+			_, end, err := c.Stream.ReceiveFrameWithEnd(ctx)
+			if err != nil {
+				got <- err
+				return err
+			}
+			if end != stream.EndFlagPartial {
+				got <- nil
+				return nil
+			}
+		}
+	})
+
+	c, done := serveOne(t, srv)
+	go func() {
+		var cmd [8]byte
+		binary.BigEndian.PutUint64(cmd[:], rawCmd)
+		if writeFrameHeader(c, stream.EndFlagPartial, len(cmd)) != nil {
+			return
+		}
+		if _, err := c.Write(cmd[:]); err != nil {
+			return
+		}
+		body := bytes.Repeat([]byte{'x'}, stream.MaxMessageSize)
+		for i := range frames {
+			end := byte(stream.EndFlagPartial)
+			if i == frames-1 {
+				end = stream.EndFlagComplete
+			}
+			if writeFrameHeader(c, end, len(body)) != nil {
+				return
+			}
+			if _, err := c.Write(body); err != nil {
+				return
+			}
+		}
+	}()
+	err := <-got
+	if serr := <-done; serr == nil {
+		t.Errorf("ServeConn returned nil after the handler's read failed")
+	}
+	if !errors.Is(err, stream.ErrMessageTooLarge) {
+		t.Fatalf("raw handler read of an oversized opening message: err = %v, want ErrMessageTooLarge", err)
 	}
 }

@@ -147,7 +147,7 @@ type Stream struct {
 	held   atomic.Int64
 }
 
-// ReceiveBudget accounts for the memory a Stream allocates to receive
+// ReceiveBudget accounts for the frame buffers a Stream allocates to receive
 // messages, so a program can bound what its connections hold and refuse or
 // slow down new work near a limit.
 //
@@ -164,6 +164,11 @@ type Stream struct {
 // than is reserved for it. The server package attaches a budget only while a
 // connection is pending, when its messages are bounded by the pre-handshake
 // message limit (see server.Server.ReceiveBudget).
+//
+// It counts frame buffers only. Copies made from them -- decrypted
+// plaintext, a message's own buffer, a security method's -- are not
+// reserved, so a stream's real footprint is a small multiple of what it
+// holds against the budget.
 //
 // A non-nil error from Reserve fails the read: the stream releases what it
 // holds and returns an error that wraps both ErrBufferRefused and the budget's
@@ -529,6 +534,9 @@ func (s *Stream) readFrameBody(ctx context.Context, n int) ([]byte, error) {
 	got := 0
 	for {
 		if err := s.readWithContext(ctx, buf[got:]); err != nil {
+			if got > 0 && errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF // the frame was cut off part-way
+			}
 			return nil, fmt.Errorf("failed to read message data: %w", s.checkResumeRejected(err))
 		}
 		s.bytesReceived.Add(uint64(len(buf) - got))

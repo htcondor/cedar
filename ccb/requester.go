@@ -470,6 +470,7 @@ func acceptReversed(ctx context.Context, ln net.Listener, connectID string) (net
 		// shared-port or tunneled listener.
 		_ = conn.SetReadDeadline(time.Now().Add(reverseConnectHelloTimeout))
 		s := stream.NewStream(conn)
+		s.SetMessageLimit(stream.DefaultPreAuthMessageLimit) // any peer may connect here
 		helloAd, err := readReverseConnect(ctx, s)
 		if err != nil {
 			_ = conn.Close()
