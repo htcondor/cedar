@@ -92,8 +92,9 @@ func TestJWTValidationWithKeyID(t *testing.T) {
 			t.Errorf("Expected client ID 'testuser@example.com', got: %s", authData.ClientID)
 		}
 
-		// Check that server ID was set
-		expectedServerID := "server@example.com"
+		// Check that server ID was set: a peer of no known version gets the
+		// pre-23.9 name, with the trust domain for want of a UID_DOMAIN.
+		expectedServerID := "condor_pool@example.com"
 		if authData.ServerID != expectedServerID {
 			t.Errorf("Expected server ID '%s', got: %s", expectedServerID, authData.ServerID)
 		}
