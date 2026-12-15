@@ -76,6 +76,7 @@ var brokerFieldDispositions = map[string]brokerDisposition{
 	"TokenSigningKeyDir":           dispositionCarried,
 	"TokenMaxAge":                  dispositionCarried,
 	"IssuerKeys":                   dispositionCarried,
+	"TokenRevoked":                 dispositionCarried, // server-side; inert on a client leg
 	"CondorUsername":               dispositionCarried,
 	"FSRootToCondor":               dispositionCarried,
 	"CondorPrivRunner":             dispositionCarried,

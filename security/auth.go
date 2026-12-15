@@ -430,6 +430,12 @@ type SecurityConfig struct {
 	TokenMaxAge int
 	// List of issuer key names accepted by server (from IssuerKeys ClassAd attribute)
 	IssuerKeys []string
+	// TokenRevoked, if set, is HTCondor's SEC_TOKEN_REVOCATION_EXPR: the server
+	// asks it about every IDTOKEN whose signing key, expiry and age have
+	// checked out (in the TOKEN handshake and in VerifyIDToken), and refuses
+	// the token when it reports true. SciTokens are not asked, as in HTCondor.
+	// Nil revokes nothing. See TokenRevocationExpr.
+	TokenRevoked TokenRevocationCheck
 
 	// CondorUsername is the service account HTCondor daemons run as (the "condor"
 	// user). When set, FS authentication mirrors C++ condor_auth_fs: the client, when

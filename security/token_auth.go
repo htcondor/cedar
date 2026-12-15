@@ -1016,6 +1016,9 @@ func (a *Authenticator) validateTokenAndDeriveKeys(authData *TokenAuthData, nego
 	if err := a.validateTokenTiming(claims, negotiation.ServerConfig); err != nil {
 		return fmt.Errorf("token validation failed: %w", err)
 	}
+	if err := checkTokenRevocation(negotiation.ServerConfig, payloadBytes); err != nil {
+		return err
+	}
 
 	// Extract the subject from the claims. The identity has to come from the
 	// signed token and nowhere else: authData.ClientID already holds the client
