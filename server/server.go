@@ -34,6 +34,7 @@ import (
 	"github.com/htcondor/cedar/commands"
 	"github.com/htcondor/cedar/message"
 	"github.com/htcondor/cedar/security"
+	"github.com/htcondor/cedar/server/sharedport"
 	"github.com/htcondor/cedar/stream"
 )
 
@@ -250,6 +251,16 @@ type Server struct {
 	// or less means no limit beyond the per-frame stream.MaxMessageSize. It
 	// changes nothing on the wire.
 	PreAuthMessageLimit int
+
+	// AcceptSharedPortID, if set, lets a connection open with the
+	// SHARED_PORT_CONNECT request a client sends first when its address
+	// names a shared-port id (?sock=), so a client given such an address
+	// reaches this server listening on the port itself. ServeConn reads the
+	// request, asks AcceptSharedPortID whether it serves the id, and then
+	// reads the client's command. An id it refuses, a malformed request or a
+	// second request closes the connection. Nil keeps SHARED_PORT_CONNECT
+	// an unknown command.
+	AcceptSharedPortID func(id string) bool
 
 	// ReceiveBudget, if set, supplies the budget a pending connection's
 	// stream reserves its frame buffers from (see stream.ReceiveBudget), so
@@ -680,6 +691,34 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 	}
 }
 
+// skipSharedPortConnect reads the rest of a SHARED_PORT_CONNECT request from
+// msg, checks its id with AcceptSharedPortID, and reads the command after it
+// as a new message, which it returns with the command.
+func (s *Server) skipSharedPortConnect(ctx context.Context, st *stream.Stream, msg *message.Message) (*message.Message, int, error) {
+	id, _, err := sharedport.ReadConnectArgs(ctx, msg)
+	if err != nil {
+		return nil, 0, fmt.Errorf("reading SHARED_PORT_CONNECT: %w", err)
+	}
+	if !s.AcceptSharedPortID(id) {
+		return nil, 0, fmt.Errorf("shared port id %q is not served here", id)
+	}
+	// The client resets its handshake digests after the request unless it
+	// named the shared-port server itself ("self"), which sees the whole
+	// conversation; reset ours to match.
+	if id != "self" {
+		st.ResetHandshakeDigests()
+	}
+	next := message.NewMessageFromStream(st)
+	cmd, err := next.GetInt(ctx)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to read command after SHARED_PORT_CONNECT: %w", err)
+	}
+	if cmd == commands.SHARED_PORT_CONNECT {
+		return nil, 0, fmt.Errorf("a second SHARED_PORT_CONNECT")
+	}
+	return next, cmd, nil
+}
+
 // errKeepOpen is a sentinel a handler can return (via KeepOpen) to indicate it
 // has taken ownership of the connection and ServeConn must not close it.
 var errKeepOpen = fmt.Errorf("cedar/server: connection kept open by handler")
@@ -863,6 +902,15 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 		err = pc.failed(fmt.Errorf("cedar/server: failed to read command: %w", err))
 		s.auditCommandUnread(ctx, conn, pc, opening, err)
 		return err
+	}
+	if cmd == commands.SHARED_PORT_CONNECT && s.AcceptSharedPortID != nil {
+		msg, cmd, err = s.skipSharedPortConnect(ctx, st, msg)
+		if err != nil {
+			_ = conn.Close()
+			err = pc.failed(fmt.Errorf("cedar/server: %w", err))
+			s.auditCommandUnread(ctx, conn, pc, opening, err)
+			return err
+		}
 	}
 	if opening != nil && opening.drained() {
 		// The stream reads conn itself from here on, so nothing after the

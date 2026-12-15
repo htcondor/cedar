@@ -500,6 +500,14 @@ func readConnectRequest(ctx context.Context, conn net.Conn) (id, clientName stri
 	if cmd != int32(commands.SHARED_PORT_CONNECT) {
 		return "", "", fmt.Errorf("got command %d, want SHARED_PORT_CONNECT (%d)", cmd, commands.SHARED_PORT_CONNECT)
 	}
+	return ReadConnectArgs(ctx, msg)
+}
+
+// ReadConnectArgs reads the rest of a SHARED_PORT_CONNECT request from msg,
+// whose command msg has already returned: the id, the client's name, the
+// deadline and the trailing arguments, which are ignored. It reads nothing
+// past the request, and refuses an id addresses.IsValidSharedPortID refuses.
+func ReadConnectArgs(ctx context.Context, msg *message.Message) (id, clientName string, err error) {
 	id, err = msg.GetStringWithMaxSize(ctx, maxStringField)
 	if err != nil {
 		return "", "", fmt.Errorf("reading shared port id: %w", err)
