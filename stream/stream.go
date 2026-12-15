@@ -910,6 +910,23 @@ func (s *Stream) FinalizeDigests() {
 	s.finalizeRecvDigest()
 }
 
+// ResetHandshakeDigests discards what both handshake digests have taken in, as
+// HTCondor's ReliSock::resetHeaderMD does. A client that sends a
+// SHARED_PORT_CONNECT request resets its digests after it, since a
+// condor_shared_port consumes the request and its daemon never sees it; a
+// server that reads the request itself resets its own to match. It does
+// nothing to a digest already frozen for encryption.
+func (s *Stream) ResetHandshakeDigests() {
+	if s.finalSendDigest == nil {
+		s.sendDigest = sha256.New()
+		s.sendDigestWritten = false
+	}
+	if s.finalRecvDigest == nil {
+		s.recvDigest = sha256.New()
+		s.recvDigestWritten = false
+	}
+}
+
 // finalizeRecvDigest is the receive-side counterpart of finalizeSendDigest.
 func (s *Stream) finalizeRecvDigest() {
 	if s.finalRecvDigest != nil {
