@@ -43,6 +43,7 @@ import (
 
 	"github.com/htcondor/cedar/audit"
 	"github.com/htcondor/cedar/message"
+	"github.com/htcondor/cedar/version"
 )
 
 // ErrNetwork is a singleton error used to wrap network/communication errors
@@ -1059,15 +1060,30 @@ func (a *Authenticator) validateTokenAndDeriveKeys(authData *TokenAuthData, nego
 	// This simulates HTCondor's token signature computation
 	authData.Signature = a.computeTokenSignature(signingKey, authData.Token)
 
-	// Set server ID based on trust domain
-	serverDomain := negotiation.ServerConfig.TrustDomain
-	if serverDomain == "" {
-		serverDomain = "htcondor"
-	}
-	authData.ServerID = "server@" + serverDomain
+	authData.ServerID = tokenServerLogin(negotiation)
 
 	// Derive keys using the same method as client
 	return a.deriveTokenKeys(authData)
+}
+
+// tokenServerLogin is the name the server gives itself in the token
+// exchange, which the client authenticates it as. It is what a C++ server's
+// Condor_Auth_Passwd::fetchLogin sends: condor@password to a peer built since
+// 23.9.0, and condor_pool@<UID_DOMAIN> to an older or unversioned one. A C++
+// client matches it against its ALLOW_CLIENT; glideins allow only
+// collector*/*, condor*/* and a few others there.
+func tokenServerLogin(negotiation *SecurityNegotiation) string {
+	if negotiation.ClientConfig != nil {
+		if v, ok := version.Parse(negotiation.ClientConfig.RemoteVersion); ok &&
+			v.AtLeast(version.CondorVersion{Major: 23, Minor: 9}) {
+			return "condor@password"
+		}
+	}
+	domain := negotiation.ServerConfig.LocalUIDDomain()
+	if domain == "" {
+		domain = negotiation.ServerConfig.TrustDomain
+	}
+	return "condor_pool@" + domain
 }
 
 // simple_scramble undoes HTCondor's simple scrambling (XOR with 0xdeadbeef)
