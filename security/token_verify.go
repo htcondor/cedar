@@ -27,7 +27,9 @@ type IDTokenClaims struct {
 // or the SEC_TOKEN_POOL_SIGNING_KEY_FILE / SEC_PASSWORD_DIRECTORY env fallbacks);
 // the key ID is the JWT "kid" header ("" => "POOL"). Expiration is always
 // enforced; the issued-at max age (SEC_TOKEN_MAX_AGE / cfg.TokenMaxAge) is off
-// unless set to a positive value, matching HTCondor's default of -1.
+// unless set to a positive value, matching HTCondor's default of -1. A token
+// cfg.TokenRevoked reports revoked is refused with an error wrapping
+// ErrTokenRevoked.
 //
 // This is the standalone equivalent of the server side of the IDTOKENS CEDAR
 // handshake, for validating an IDTOKEN presented as a bearer token OUTSIDE a
@@ -66,11 +68,18 @@ func VerifyIDToken(tokenStr string, cfg *SecurityConfig) (*IDTokenClaims, error)
 		return nil, fmt.Errorf("security: IDTOKEN signature verification failed")
 	}
 
-	claims, err := decodeJWTSegment(parts[1])
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
 		return nil, fmt.Errorf("security: bad JWT payload: %w", err)
 	}
+	var claims map[string]interface{}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return nil, fmt.Errorf("security: bad JWT payload: %w", err)
+	}
 	if err := a.validateTokenTiming(claims, cfg); err != nil {
+		return nil, fmt.Errorf("security: IDTOKEN %w", err)
+	}
+	if err := checkTokenRevocation(cfg, payload); err != nil {
 		return nil, fmt.Errorf("security: IDTOKEN %w", err)
 	}
 

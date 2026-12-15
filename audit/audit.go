@@ -165,6 +165,7 @@ const (
 	ReasonNoMethodSelected  Reason = "no_method_selected" // the client offered no method the server accepts
 	ReasonClientGaveUp      Reason = "client_gave_up"     // the client ran out of methods while authentication was required
 	ReasonMethodUnsupported Reason = "method_unsupported" // the method is not implemented
+	ReasonRevoked           Reason = "revoked"            // the server's revocation policy refused the credential the peer presented (security.SecurityConfig.TokenRevoked)
 
 	// HandshakeFailed at StageKeyExchange.
 	ReasonKeyExchange Reason = "key_exchange"
