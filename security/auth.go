@@ -1547,14 +1547,15 @@ func (a *Authenticator) serverHandshake(ctx context.Context, msg *message.Messag
 const DefaultRemoteVersion = "$CondorVersion: 25.4.0 2025-10-31 BuildID: 847437 PackageID: 25.4.0-0.847437 GitSHA: a6507f91 RC $"
 
 // advertisedVersion is the RemoteVersion this side sends its peer: the
-// configured one, else DefaultRemoteVersion. Every ad that carries our version
-// -- handshake request and reply, resumption request and reply -- uses it, so a
-// peer sees the same version whether the session was negotiated or resumed.
+// configured one, else the process default (SetDefaultRemoteVersion, else
+// DefaultRemoteVersion). Every ad that carries our version -- handshake
+// request and reply, resumption request and reply -- uses it, so a peer sees
+// the same version whether the session was negotiated or resumed.
 func (c *SecurityConfig) advertisedVersion() string {
 	if c.RemoteVersion != "" {
 		return c.RemoteVersion
 	}
-	return DefaultRemoteVersion
+	return defaultRemoteVersion()
 }
 
 // createClientSecurityAd creates the client security ClassAd for handshake
