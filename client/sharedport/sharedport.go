@@ -71,13 +71,35 @@ func (spc *SharedPortClient) ConnectViaSharedPort(ctx context.Context, sharedPor
 	// Best-effort TCP keepalives so a dead peer is detected (see stream.KeepAliveConfig).
 	_ = spc.KeepAlive.Apply(conn)
 
-	// Create a stream for the connection
-	s := stream.NewStream(conn)
+	s, err := spc.RouteConn(ctx, conn, sharedPortID, deadline)
+	if err != nil {
+		_ = conn.Close() // Ignore error during cleanup
+		return nil, err
+	}
+
+	// Set peer address in HTCondor sinful string format
+	peerAddr := fmt.Sprintf("<%s?sock=%s>", sharedPortAddr, sharedPortID)
+	s.SetPeerAddr(peerAddr)
+
+	return s, nil
+}
+
+// RouteConn asks the shared port server at the other end of conn to hand the
+// connection to the daemon named sharedPortID, and returns a stream for
+// talking to that daemon. conn must already be connected to the shared port
+// server, by whatever route: ConnectViaSharedPort dials it directly, while a
+// CCB reverse or broker-relayed connection to a daemon behind a shared port
+// arrives at the shared port server too, since that is what registered with
+// the broker (C++ sends the id after either; see Sock::enter_connected_state).
+//
+// conn is not closed on error; the caller owns it.
+func (spc *SharedPortClient) RouteConn(ctx context.Context, conn net.Conn, sharedPortID string, deadline time.Duration) (*stream.Stream, error) {
+	if !addresses.IsValidSharedPortID(sharedPortID) {
+		return nil, fmt.Errorf("invalid shared port ID: %s", sharedPortID)
+	}
 
 	// Send the shared port connection request
-	err = spc.sendSharedPortRequest(ctx, s, sharedPortID, deadline)
-	if err != nil {
-		_ = s.Close() // Ignore error during cleanup
+	if err := spc.sendSharedPortRequest(ctx, stream.NewStream(conn), sharedPortID, deadline); err != nil {
 		return nil, fmt.Errorf("failed to send shared port request: %w", err)
 	}
 
@@ -85,13 +107,7 @@ func (spc *SharedPortClient) ConnectViaSharedPort(ctx context.Context, sharedPor
 	// However, the shared port server saw the first message but the target daemon
 	// did not.  Hence, we need to recreate the stream to reset any state so the
 	// message digests (if any) are correct.  This matches the behavior of the C++ implementation.
-	s = stream.NewStream(conn)
-
-	// Set peer address in HTCondor sinful string format
-	peerAddr := fmt.Sprintf("<%s?sock=%s>", sharedPortAddr, sharedPortID)
-	s.SetPeerAddr(peerAddr)
-
-	return s, nil
+	return stream.NewStream(conn), nil
 }
 
 // ConnectToHTCondorAddress is a convenience function that can connect to any HTCondor address,

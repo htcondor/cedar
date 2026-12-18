@@ -48,7 +48,8 @@ type DialInfo struct {
 	// recorded.
 	Address string
 
-	// SharedPortID is the daemon's shared-port socket name, for RouteSharedPort.
+	// SharedPortID is the daemon's shared-port socket name, for RouteSharedPort,
+	// and for RouteCCB when the daemon sits behind a shared port server.
 	SharedPortID string
 
 	// Duration is the time Connect took: the TCP connection, plus the
