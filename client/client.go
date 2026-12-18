@@ -210,7 +210,21 @@ func (c *HTCondorClient) Connect(ctx context.Context) error {
 		// Best-effort keepalives on the CCB-brokered connection (no-op if the
 		// broker handed back a non-TCP conn).
 		_ = c.config.keepAliveConfig().Apply(conn)
-		c.stream = stream.NewStream(conn)
+		if sinful.SharedPortID == "" {
+			c.stream = stream.NewStream(conn)
+		} else {
+			// A daemon behind a shared port does not register with the
+			// broker itself; its shared port server does, and the sinful
+			// carries the server's CCB contact plus the daemon's sock id.
+			// So the connection lands on the shared port server, which must
+			// be told which daemon to hand it to before the handshake.
+			c.dial.SharedPortID = sinful.SharedPortID
+			c.stream, err = c.sharedPortClient.RouteConn(ctx, conn, sinful.SharedPortID, c.config.Timeout)
+			if err != nil {
+				_ = conn.Close()
+				return fmt.Errorf("failed to reach %s via CCB: %w", c.config.Address, err)
+			}
+		}
 		c.stream.SetPeerAddr(c.config.Address)
 		return nil
 	}
