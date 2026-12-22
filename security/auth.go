@@ -668,6 +668,25 @@ type SecurityNegotiation struct {
 	// id and scopes, or a certificate's subject and issuer. nil when the
 	// method verified no such credential, and for a resumed session.
 	Credential *audit.Credential
+
+	// session is, on a server, the session the handshake created or
+	// resumed; nil if it created none.
+	session *SessionEntry
+}
+
+// RenewSession reports, on a server, whether the session the handshake
+// created or resumed is still live, and renews its lease if it is. A server
+// that runs further commands on the connection calls it before each one. It
+// is true when the handshake created no session.
+func (n *SecurityNegotiation) RenewSession() bool {
+	if n.session == nil {
+		return true
+	}
+	if n.session.IsExpired() {
+		return false
+	}
+	n.session.RenewLease()
+	return true
 }
 
 // GetSharedSecret returns the shared secret (read-only access)
@@ -1287,6 +1306,7 @@ func (a *Authenticator) handleSessionResumption(ctx context.Context, sessionID s
 		ServerConfig: a.config,
 		IsClient:     false,
 		SessionId:    sessionID,
+		session:      entry,
 	}
 
 	// Restore session information and mark as resumed
@@ -1999,6 +2019,12 @@ func (a *Authenticator) createPostAuthAd(negotiation *SecurityNegotiation, tried
 			sessionLease = negotiation.ServerConfig.SessionLease
 		}
 	}
+	// The session ends when the credential it was authenticated with expires.
+	if c := negotiation.Credential; c != nil && !c.Expires.IsZero() {
+		if left := int(time.Until(c.Expires) / time.Second); left < sessionDuration {
+			sessionDuration = max(left, 1)
+		}
+	}
 	_ = ad.Set("SessionDuration", sessionDuration)
 	_ = ad.Set("SessionLease", sessionLease)
 
@@ -2107,14 +2133,15 @@ func (a *Authenticator) storeSession(negotiation *SecurityNegotiation, sessionID
 	if a.stream != nil {
 		clientAddr = a.stream.GetPeerAddr()
 	}
-	if clientAddr == "" {
-		slog.Info(fmt.Sprintf("🔐 SERVER: Cannot store session %s, client address unknown", redactSessionID(sessionID)), "destination", "cedar")
-		return
-	}
 
 	// Create session entry with client address (for incoming sessions from clients)
 	entry := NewSessionEntry(sessionID, clientAddr, keyInfo, policy, expiration, lease, a.config.SecurityTag)
 	entry.negotiated = true
+	negotiation.session = entry // it ends the connection's session even if it is not cached
+	if clientAddr == "" {
+		slog.Info(fmt.Sprintf("🔐 SERVER: Cannot store session %s, client address unknown", redactSessionID(sessionID)), "destination", "cedar")
+		return
+	}
 
 	// Keep a live session already under this id, as storeClientSession does:
 	// a process that is both client and server holds both kinds of session in

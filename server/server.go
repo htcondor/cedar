@@ -1060,6 +1060,14 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 				_ = conn.Close()
 				return nil
 			}
+			// A command runs only while the session lasts. The peer reconnects
+			// and authenticates again.
+			if !neg.RenewSession() {
+				slog.Debug("cedar/server: closing a kept-open connection: its session ended", "remote", peerAddr,
+					"command", realCmd, "destination", "cedar")
+				_ = conn.Close()
+				return nil
+			}
 		}
 	}
 

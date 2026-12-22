@@ -89,53 +89,45 @@ func TestSessionCacheExpiration(t *testing.T) {
 	}
 }
 
+// A session ends at its duration or when its lease lapses, whichever is
+// first, as HTCondor's KeyCacheEntry does: renewing the lease keeps a session
+// in use alive, but never past its duration.
 func TestSessionCacheLeaseRenewal(t *testing.T) {
 	cache := NewSessionCache()
-
-	keyInfo := &KeyInfo{
-		Data:     []byte("test-key"),
-		Protocol: "AESGCM",
-	}
-
+	keyInfo := &KeyInfo{Data: []byte("test-key"), Protocol: "AESGCM"}
 	policy := classad.New()
 
-	// Create session with short expiration but renewable lease
-	expiration := time.Now().Add(1 * time.Second)
-	lease := 1 * time.Hour
-	entry := NewSessionEntry("renewable-session", "192.168.1.1:1234", keyInfo, policy, expiration, lease, "")
-
+	// The duration ends it, however recently the lease was renewed.
+	entry := NewSessionEntry("short-duration", "192.168.1.1:1234", keyInfo, policy, time.Now().Add(100*time.Millisecond), time.Hour, "")
 	cache.Store(entry)
-
-	// Wait for it to almost expire
-	time.Sleep(1100 * time.Millisecond)
-
-	// Lookup and renew
-	_, ok := cache.LookupNonExpired("renewable-session")
-	if ok {
-		t.Error("Session should have expired before renewal")
-	}
-
-	// Create new entry with renewable lease
-	expiration = time.Now().Add(100 * time.Millisecond)
-	entry = NewSessionEntry("renewable-session-2", "192.168.1.1:1234", keyInfo, policy, expiration, lease, "")
-	cache.Store(entry)
-
-	// Renew before expiration
-	retrieved, ok := cache.Lookup("renewable-session-2")
-	if !ok {
-		t.Fatal("Failed to lookup session before expiration")
-	}
-
-	retrieved.RenewLease()
-	cache.Store(retrieved) // Update the cache
-
-	// Wait past original expiration
+	entry.RenewLease()
 	time.Sleep(150 * time.Millisecond)
+	if _, ok := cache.LookupNonExpired("short-duration"); ok {
+		t.Error("a renewed lease kept the session past its duration")
+	}
 
-	// Should still be valid due to renewal
-	_, ok = cache.Lookup("renewable-session-2")
-	if !ok {
-		t.Error("Expected renewed session to still be valid")
+	// The lease ends it when it is not renewed.
+	cache.Store(NewSessionEntry("short-lease", "192.168.1.1:1234", keyInfo, policy, time.Now().Add(time.Hour), 100*time.Millisecond, ""))
+	time.Sleep(150 * time.Millisecond)
+	if _, ok := cache.Lookup("short-lease"); ok {
+		t.Error("the session outlived its lease")
+	}
+
+	// Renewing the lease keeps it alive.
+	entry = NewSessionEntry("renewed", "192.168.1.1:1234", keyInfo, policy, time.Now().Add(time.Hour), 100*time.Millisecond, "")
+	cache.Store(entry)
+	for range 3 {
+		time.Sleep(60 * time.Millisecond)
+		if _, ok := cache.Lookup("renewed"); !ok {
+			t.Fatal("a session whose lease was renewed ended")
+		}
+		entry.RenewLease()
+	}
+
+	// With no lease, only the duration ends it.
+	cache.Store(NewSessionEntry("no-lease", "192.168.1.1:1234", keyInfo, policy, time.Now().Add(time.Hour), 0, ""))
+	if _, ok := cache.Lookup("no-lease"); !ok {
+		t.Error("a session without a lease ended before its duration")
 	}
 }
 

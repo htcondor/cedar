@@ -21,17 +21,21 @@ type KeyInfo struct {
 }
 
 // SessionEntry represents a cached security session. One entry is shared by every
-// connection that resumes the session, so its mutable fields (expiration,
+// connection that resumes the session, so its mutable fields (leaseExpiration,
 // lastPeerVersion, inherited) are guarded by mu; the rest are immutable after
 // construction. A concurrent collector/CCB resuming one session from many
 // connections would otherwise race on these (caught by TestConcurrentServerHandshakes).
 type SessionEntry struct {
-	mu              sync.Mutex
-	id              string
-	addr            string // Remote address this session is for (empty for incoming sessions)
-	keyInfo         *KeyInfo
-	policy          *classad.ClassAd
-	expiration      time.Time // guarded by mu
+	mu      sync.Mutex
+	id      string
+	addr    string // Remote address this session is for (empty for incoming sessions)
+	keyInfo *KeyInfo
+	policy  *classad.ClassAd
+	// A session ends at expiration, from its duration, or at
+	// leaseExpiration, which each use renews, whichever is first, as
+	// HTCondor's KeyCacheEntry does. Zero means no such limit.
+	expiration      time.Time
+	leaseExpiration time.Time // guarded by mu
 	lease           time.Duration
 	lastPeerVersion string // guarded by mu
 	tag             string // Security context tag
@@ -42,7 +46,8 @@ type SessionEntry struct {
 
 // NewSessionEntry creates a new session cache entry
 func NewSessionEntry(id, addr string, keyInfo *KeyInfo, policy *classad.ClassAd, expiration time.Time, lease time.Duration, tag string) *SessionEntry {
-	return &SessionEntry{
+	now := time.Now()
+	e := &SessionEntry{
 		id:         id,
 		addr:       addr,
 		keyInfo:    keyInfo,
@@ -50,8 +55,12 @@ func NewSessionEntry(id, addr string, keyInfo *KeyInfo, policy *classad.ClassAd,
 		expiration: expiration,
 		lease:      lease,
 		tag:        tag,
-		createdAt:  time.Now(),
+		createdAt:  now,
 	}
+	if lease > 0 {
+		e.leaseExpiration = now.Add(lease)
+	}
+	return e
 }
 
 // ID returns the session ID
@@ -74,10 +83,9 @@ func (s *SessionEntry) Policy() *classad.ClassAd {
 	return s.policy
 }
 
-// Expiration returns the expiration time
+// Expiration returns when the session's duration ends, zero for never. Its
+// lease can end it sooner.
 func (s *SessionEntry) Expiration() time.Time {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	return s.expiration
 }
 
@@ -133,18 +141,20 @@ func (s *SessionEntry) SetInherited(v bool) {
 func (s *SessionEntry) IsExpired() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.expiration.IsZero() {
-		return false
+	now := time.Now()
+	if !s.expiration.IsZero() && now.After(s.expiration) {
+		return true
 	}
-	return time.Now().After(s.expiration)
+	return !s.leaseExpiration.IsZero() && now.After(s.leaseExpiration)
 }
 
-// RenewLease renews the session lease
+// RenewLease renews the session lease. It never extends the session past
+// Expiration.
 func (s *SessionEntry) RenewLease() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.lease.Seconds() != 0 {
-		s.expiration = time.Now().Add(s.lease)
+	if s.lease > 0 {
+		s.leaseExpiration = time.Now().Add(s.lease)
 	}
 }
 
@@ -473,8 +483,8 @@ func (c *SessionCache) invalidateExpiredLocked() []*SessionEntry {
 	var ended []*SessionEntry
 
 	for id, entry := range c.sessions {
-		// IsExpired reads the expiration under the entry's own lock; reading
-		// entry.expiration directly here raced RenewLease, which writes it.
+		// IsExpired reads the lease's expiration under the entry's own lock;
+		// reading it directly here would race RenewLease, which writes it.
 		if entry.IsExpired() {
 			delete(c.sessions, id)
 			ended = append(ended, entry)
@@ -519,7 +529,13 @@ func (c *SessionCache) DebugDump() string {
 		if !entry.expiration.IsZero() {
 			exp = entry.expiration.Format(time.RFC3339Nano)
 		}
-		fmt.Fprintf(&b, "- id=%s addr=%s tag=%s lease=%s exp=%s\n", id, entry.addr, entry.tag, entry.lease, exp)
+		entry.mu.Lock()
+		leaseExp := "none"
+		if !entry.leaseExpiration.IsZero() {
+			leaseExp = entry.leaseExpiration.Format(time.RFC3339Nano)
+		}
+		entry.mu.Unlock()
+		fmt.Fprintf(&b, "- id=%s addr=%s tag=%s lease=%s exp=%s lease_exp=%s\n", id, entry.addr, entry.tag, entry.lease, exp, leaseExp)
 	}
 
 	b.WriteString("command_map:\n")
