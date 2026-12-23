@@ -627,10 +627,18 @@ const fsSharedPortSuffix = "?sock="
 // (basename guard, from_ip_and_port_string, client_peer == my_addr, and the
 // shared-port id against our own when we know it; see SecurityConfig.SharedPortID).
 //
-// When the extension names some other endpoint -- the client dialed the address
-// we advertise through TCP_FORWARDING_HOST or NAT, and our local address is a
-// pod or host IP behind it -- it is accepted only if SecurityConfig.CommandSinful
-// is set and points to that endpoint, as C++ accepts it when its own command
+// The extension is read as the C++ client writes it and C++ parses it: exactly
+// "ip:port" or "ip:port?sock=ID", the port all decimal digits, nothing after.
+//
+// When it names the local address and carries a sock, the id must be ours: the
+// SharedPortID, or failing that the top-level sock of CommandSinful, with no
+// default-id rule, as C++ compares it against its own command sinful's sock.
+// With neither known, a valid id is accepted on the ip:port check alone.
+//
+// When it names some other endpoint -- the client dialed the address we
+// advertise through TCP_FORWARDING_HOST or NAT, and our local address is a pod
+// or host IP behind it -- it is accepted only if SecurityConfig.CommandSinful is
+// set and points to that endpoint, as C++ accepts it when its own command
 // sinful does (see commandSinfulPointsTo). Without a CommandSinful the
 // extension must name the local address.
 func (a *Authenticator) verifyServerChannelBindingExt(ext string) error {
@@ -650,6 +658,10 @@ func (a *Authenticator) verifyServerChannelBindingExt(ext string) error {
 	if err != nil {
 		return fmt.Errorf("extension %q is not a valid ip:port: %w", ext, err)
 	}
+	// from_ip_and_port_string: the port is decimal and ends the string.
+	if _, err := strconv.ParseUint(ep, 10, 16); err != nil {
+		return fmt.Errorf("extension %q does not end in a valid port", ext)
+	}
 	eip := net.ParseIP(eh)
 	if eip == nil {
 		return fmt.Errorf("extension host %q is not an IP", eh)
@@ -659,11 +671,25 @@ func (a *Authenticator) verifyServerChannelBindingExt(ext string) error {
 		return fmt.Errorf("cannot determine local endpoint to verify channel binding")
 	}
 	if ep == lport && eip.Equal(net.ParseIP(lip)) {
+		if hasSock && a.config != nil && a.config.SharedPortID == "" && a.config.CommandSinful != "" {
+			ourID := ""
+			if myself, err := addresses.ParseSinful(a.config.CommandSinful); err == nil {
+				ourID = myself.SharedPortID
+			}
+			if ourID == "" || sockID != ourID {
+				return fmt.Errorf("extension shared-port id %q does not match ours %q", sockID, ourID)
+			}
+		}
 		return nil
 	}
-	if a.config != nil && a.config.CommandSinful != "" &&
-		commandSinfulPointsTo(a.config.CommandSinful, ext, hasSock, a.config.SharedPortDefaultID) {
-		return nil
+	if a.config != nil && a.config.CommandSinful != "" {
+		client := addresses.SinfulInfo{Host: eh, Port: ep}
+		if hasSock {
+			client.SharedPortID = sockID
+		}
+		if commandSinfulPointsTo(a.config.CommandSinful, client, a.config.SharedPortDefaultID) {
+			return nil
+		}
 	}
 	return fmt.Errorf("extension %s does not match our endpoint %s:%s", ext, lip, lport)
 }
@@ -680,18 +706,16 @@ func (a *Authenticator) verifyServerChannelBindingExt(ext string) error {
 //	...
 //	if (myself.addressPointsToMe(client_peer_sinful)) client_ext_matches = true;
 //
-// Only the top-level sock is cleared when the client reported none; a sock on
-// the PrivAddr stays, as in C++.
-func commandSinfulPointsTo(commandSinful, ext string, extHasSock bool, defaultID string) bool {
+// client is the extension already validated by the caller: an IP host, a
+// decimal port, and the shared-port id it reported, if any. Only the top-level
+// sock is cleared when the client reported none; a sock on the PrivAddr stays,
+// as in C++.
+func commandSinfulPointsTo(commandSinful string, client addresses.SinfulInfo, defaultID string) bool {
 	myself, err := addresses.ParseSinful(commandSinful)
 	if err != nil {
 		return false
 	}
-	client, err := addresses.ParseSinful(ext)
-	if err != nil {
-		return false
-	}
-	if !extHasSock {
+	if client.SharedPortID == "" {
 		myself.SharedPortID = ""
 	}
 	if defaultID == "" {
@@ -705,7 +729,7 @@ func commandSinfulPointsTo(commandSinful, ext string, extHasSock bool, defaultID
 //
 //   - The ports must be equal. Then the hosts must be equal as strings, or
 //     addr's host must be an IP that, with addr's port, is one of me's addrs=,
-//     or addr must be a loopback address while me is the daemon's own
+//     or addr must be a loopback address (127/8 or ::1, not IPv4-mapped) while me is the daemon's own
 //     command sinful (ourHost is that sinful's host, global_dc_sinful() in C++).
 //   - When the address matched, the shared-port ids must both be absent or be
 //     equal; if only one side has an id, it must be defaultID
@@ -728,7 +752,9 @@ func sinfulPointsTo(me, addr addresses.SinfulInfo, ourHost, defaultID string) bo
 			}
 		}
 		if !matched && ourHost != "" && unbracketHost(me.Host) == unbracketHost(ourHost) {
-			if ip, err := netip.ParseAddr(unbracketHost(addr.Host)); err == nil && ip.IsLoopback() {
+			// IN6_IS_ADDR_LOOPBACK is ::1 only: an IPv4-mapped 127/8 address
+			// is not loopback to C++, though netip unmaps it.
+			if ip, err := netip.ParseAddr(unbracketHost(addr.Host)); err == nil && !ip.Is4In6() && ip.IsLoopback() {
 				matched = true
 			}
 		}

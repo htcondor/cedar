@@ -112,6 +112,54 @@ func TestVerifyServerChannelBindingExtCommandSinful(t *testing.T) {
 		{"no shared port, configured default id", "<203.0.113.5:9618>", "", "cm", "203.0.113.5:9618?sock=cm", true},
 		{"no shared port, configured default id, client names collector", "<203.0.113.5:9618>", "", "cm", "203.0.113.5:9618?sock=collector", false},
 
+		// An IPv4-mapped loopback address is not loopback to C++
+		// (IN6_IS_ADDR_LOOPBACK); ::1 is.
+		{"IPv4-mapped loopback on our port", forwarded, "collector", "", "[::ffff:127.0.0.1]:9618", false},
+		{"IPv6 loopback on our port", forwarded, "collector", "", "[::1]:9618", true},
+
+		// The loopback rule applies against the public sinful only, so a
+		// PrivAddr on another port does not extend it to that port.
+		{
+			"loopback on the PrivAddr's port",
+			"<203.0.113.5:9618?PrivAddr=%3c10.0.0.7:9620?sock=collector%3e&sock=collector>",
+			"collector", "", "127.0.0.2:9620", false,
+		},
+		{
+			"loopback on the public port, PrivAddr on another",
+			"<203.0.113.5:9618?PrivAddr=%3c10.0.0.7:9620?sock=collector%3e&sock=collector>",
+			"collector", "", "127.0.0.2:9618", true,
+		},
+
+		// addrs= is consulted only once the primary port matches, and its
+		// entries are compared with their own ports.
+		{
+			"addrs entry on a port other than the primary's",
+			"<203.0.113.5:9618?addrs=203.0.113.5-9618+[2001-db8--5]-9700&sock=collector>",
+			"collector", "", "[2001:db8::5]:9700", false,
+		},
+		{
+			"addrs host on the primary port, entry on another",
+			"<203.0.113.5:9618?addrs=203.0.113.5-9618+[2001-db8--5]-9700&sock=collector>",
+			"collector", "", "[2001:db8::5]:9618", false,
+		},
+
+		// Only "ip:port" and "ip:port?sock=ID", as the C++ client writes
+		// them and from_ip_and_port_string reads them.
+		{"other parameter", forwarded, "collector", "", "203.0.113.5:9618?alias=x", false},
+		{"text after the port", forwarded, "collector", "", "203.0.113.5:9618>junk", false},
+		{"upper-case sock key", forwarded, "collector", "", "203.0.113.5:9618?SOCK=collector", false},
+		{"sock then another parameter", forwarded, "collector", "", "203.0.113.5:9618?sock=collector&alias=x", false},
+		{"port with a leading zero", forwarded, "collector", "", "203.0.113.5:09618", false},
+		{"port out of range", forwarded, "collector", "", "203.0.113.5:70000", false},
+		{
+			"upper-case sock key naming the default id", "<203.0.113.5:9618?sock=schedd_x>",
+			"schedd_x", "", "203.0.113.5:9618?SOCK=collector", false,
+		},
+		{
+			"upper-case sock key naming the default id, our id unset", "<203.0.113.5:9618?sock=schedd_x>",
+			"", "", "203.0.113.5:9618?SOCK=collector", false,
+		},
+
 		// No command sinful: the local address is all there is.
 		{"no command sinful", "", "collector", "", "203.0.113.5:9618", false},
 		{"unparseable command sinful", "<203.0.113.5:9618?sock=%zz>", "", "", "203.0.113.5:9618", false},
@@ -137,6 +185,50 @@ func TestVerifyServerChannelBindingExtCommandSinful(t *testing.T) {
 	a := NewAuthenticator(&SecurityConfig{CommandSinful: forwarded, SharedPortID: "collector"}, stream.NewStream(serverConn))
 	if err := a.verifyServerChannelBindingExt(fmt.Sprintf("%s:%d", local.IP, local.Port)); err != nil {
 		t.Errorf("local address rejected: %v", err)
+	}
+}
+
+// TestVerifyServerChannelBindingExtLocalSock covers an extension that names
+// the local address and carries a sock: C++ requires the id to equal its own
+// command sinful's sock, with no default-id rule. Without a SharedPortID the
+// expected id comes from CommandSinful.
+func TestVerifyServerChannelBindingExtLocalSock(t *testing.T) {
+	clientConn, serverConn := dialLoopbackPair(t)
+	defer func() { _ = clientConn.Close() }()
+	defer func() { _ = serverConn.Close() }()
+
+	local := serverConn.LocalAddr().String()
+	forwarded := "<203.0.113.5:9618?PrivAddr=%3c10.0.0.7:9618?sock=collector%3e&PrivNet=cm-pod&noUDP&sock=collector>"
+
+	cases := []struct {
+		name       string
+		sinful     string
+		ourID      string
+		ext        string
+		wantAccept bool
+	}{
+		{"command sinful sock matches", forwarded, "", local + "?sock=collector", true},
+		{"command sinful sock differs", forwarded, "", local + "?sock=schedd", false},
+		{"command sinful has no sock", "<203.0.113.5:9618>", "", local + "?sock=collector", false},
+		{"unparseable command sinful", "<203.0.113.5:9618?sock=%zz>", "", local + "?sock=collector", false},
+		{"no sock reported", forwarded, "", local, true},
+		{"SharedPortID wins over command sinful", forwarded, "schedd", local + "?sock=schedd", true},
+		{"neither known: accepted on ip:port", "", "", local + "?sock=collector", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := NewAuthenticator(&SecurityConfig{
+				SharedPortID:  tc.ourID,
+				CommandSinful: tc.sinful,
+			}, stream.NewStream(serverConn))
+			err := a.verifyServerChannelBindingExt(tc.ext)
+			if tc.wantAccept && err != nil {
+				t.Errorf("extension %q rejected: %v", tc.ext, err)
+			}
+			if !tc.wantAccept && err == nil {
+				t.Errorf("extension %q accepted, want rejected", tc.ext)
+			}
+		})
 	}
 }
 
