@@ -27,10 +27,12 @@ import (
 	"io/fs"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -625,10 +627,20 @@ const fsSharedPortSuffix = "?sock="
 // (basename guard, from_ip_and_port_string, client_peer == my_addr, and the
 // shared-port id against our own when we know it; see SecurityConfig.SharedPortID).
 //
-// cedar has no TCP_FORWARDING_HOST/sinful machinery, so a cedar server that sits
-// behind NAT (its local address differs from the client's view of it) cannot
-// verify the binding and will reject; the common case -- direct connection or a
-// NAT'd client reaching a publicly-addressed server -- verifies cleanly.
+// The extension is read as the C++ client writes it and C++ parses it: exactly
+// "ip:port" or "ip:port?sock=ID", the port all decimal digits, nothing after.
+//
+// When it names the local address and carries a sock, the id must be ours: the
+// SharedPortID, or failing that the top-level sock of CommandSinful, with no
+// default-id rule, as C++ compares it against its own command sinful's sock.
+// With neither known, a valid id is accepted on the ip:port check alone.
+//
+// When it names some other endpoint -- the client dialed the address we
+// advertise through TCP_FORWARDING_HOST or NAT, and our local address is a pod
+// or host IP behind it -- it is accepted only if SecurityConfig.CommandSinful is
+// set and points to that endpoint, as C++ accepts it when its own command
+// sinful does (see commandSinfulPointsTo). Without a CommandSinful the
+// extension must name the local address.
 func (a *Authenticator) verifyServerChannelBindingExt(ext string) error {
 	if strings.ContainsAny(ext, "/\x00") {
 		return fmt.Errorf("extension contains a path separator")
@@ -646,6 +658,10 @@ func (a *Authenticator) verifyServerChannelBindingExt(ext string) error {
 	if err != nil {
 		return fmt.Errorf("extension %q is not a valid ip:port: %w", ext, err)
 	}
+	// from_ip_and_port_string: the port is decimal and ends the string.
+	if _, err := strconv.ParseUint(ep, 10, 16); err != nil {
+		return fmt.Errorf("extension %q does not end in a valid port", ext)
+	}
 	eip := net.ParseIP(eh)
 	if eip == nil {
 		return fmt.Errorf("extension host %q is not an IP", eh)
@@ -654,10 +670,153 @@ func (a *Authenticator) verifyServerChannelBindingExt(ext string) error {
 	if !ok {
 		return fmt.Errorf("cannot determine local endpoint to verify channel binding")
 	}
-	if ep != lport || !eip.Equal(net.ParseIP(lip)) {
-		return fmt.Errorf("extension %s does not match our endpoint %s:%s", ext, lip, lport)
+	if ep == lport && eip.Equal(net.ParseIP(lip)) {
+		if hasSock && a.config != nil && a.config.SharedPortID == "" && a.config.CommandSinful != "" {
+			ourID := ""
+			if myself, err := addresses.ParseSinful(a.config.CommandSinful); err == nil {
+				ourID = myself.SharedPortID
+			}
+			if ourID == "" || sockID != ourID {
+				return fmt.Errorf("extension shared-port id %q does not match ours %q", sockID, ourID)
+			}
+		}
+		return nil
 	}
-	return nil
+	if a.config != nil && a.config.CommandSinful != "" {
+		client := addresses.SinfulInfo{Host: eh, Port: ep}
+		if hasSock {
+			client.SharedPortID = sockID
+		}
+		if commandSinfulPointsTo(a.config.CommandSinful, client, a.config.SharedPortDefaultID) {
+			return nil
+		}
+	}
+	return fmt.Errorf("extension %s does not match our endpoint %s:%s", ext, lip, lport)
+}
+
+// commandSinfulPointsTo reports whether a channel-binding extension that does
+// not name this connection's local address still names this daemon, judged
+// against the daemon's own command sinful. It is the second half of the
+// client_ext check in condor_auth_fs.cpp, for the case where the client's view
+// of our endpoint differs from our local address:
+//
+//	Sinful myself(daemonCore->InfoCommandSinfulStringMyself(false));
+//	Sinful client_peer_sinful(client_ext.c_str());
+//	if (sock_pos == std::string::npos) myself.setSharedPortID(nullptr);
+//	...
+//	if (myself.addressPointsToMe(client_peer_sinful)) client_ext_matches = true;
+//
+// client is the extension already validated by the caller: an IP host, a
+// decimal port, and the shared-port id it reported, if any. Only the top-level
+// sock is cleared when the client reported none; a sock on the PrivAddr stays,
+// as in C++.
+func commandSinfulPointsTo(commandSinful string, client addresses.SinfulInfo, defaultID string) bool {
+	myself, err := addresses.ParseSinful(commandSinful)
+	if err != nil {
+		return false
+	}
+	if client.SharedPortID == "" {
+		myself.SharedPortID = ""
+	}
+	if defaultID == "" {
+		defaultID = "collector"
+	}
+	return sinfulPointsTo(myself, client, myself.Host, defaultID)
+}
+
+// sinfulPointsTo is Sinful::addressPointsToMe (condor_sinful.cpp): whether addr
+// names the endpoint me advertises.
+//
+//   - The ports must be equal. Then the hosts must be equal as strings, or
+//     addr's host must be an IP that, with addr's port, is one of me's addrs=,
+//     or addr must be a loopback address (127/8 or ::1, not IPv4-mapped) while me is the daemon's own
+//     command sinful (ourHost is that sinful's host, global_dc_sinful() in C++).
+//   - When the address matched, the shared-port ids must both be absent or be
+//     equal; if only one side has an id, it must be defaultID
+//     (SHARED_PORT_DEFAULT_ID).
+//   - Otherwise the same test is repeated against me's PrivAddr.
+func sinfulPointsTo(me, addr addresses.SinfulInfo, ourHost, defaultID string) bool {
+	matched := false
+	if me.Host != "" && me.Port != "" && addr.Port != "" && me.Port == addr.Port {
+		if addr.Host != "" && unbracketHost(me.Host) == unbracketHost(addr.Host) {
+			matched = true
+		}
+		if !matched && addr.Host != "" {
+			if other, ok := addrPortOf(addr.Host, addr.Port); ok {
+				for _, entry := range me.Addrs {
+					if ap, ok := parseCCBSafeAddr(entry); ok && ap == other {
+						matched = true
+						break
+					}
+				}
+			}
+		}
+		if !matched && ourHost != "" && unbracketHost(me.Host) == unbracketHost(ourHost) {
+			// IN6_IS_ADDR_LOOPBACK is ::1 only: an IPv4-mapped 127/8 address
+			// is not loopback to C++, though netip unmaps it.
+			if ip, err := netip.ParseAddr(unbracketHost(addr.Host)); err == nil && !ip.Is4In6() && ip.IsLoopback() {
+				matched = true
+			}
+		}
+	}
+
+	if matched {
+		spid, addrSpid := me.SharedPortID, addr.SharedPortID
+		if spid == addrSpid {
+			return true
+		}
+		if (spid == "") != (addrSpid == "") {
+			present := spid
+			if present == "" {
+				present = addrSpid
+			}
+			if present == defaultID {
+				return true
+			}
+		}
+	}
+
+	if me.PrivateAddr != "" {
+		priv, err := addresses.ParseSinful(me.PrivateAddr)
+		if err != nil {
+			return false
+		}
+		return sinfulPointsTo(priv, addr, ourHost, defaultID)
+	}
+	return false
+}
+
+// unbracketHost strips the brackets around an IPv6 literal host, which C++'s
+// split_sin removes before a Sinful stores its host.
+func unbracketHost(h string) string {
+	if len(h) >= 2 && h[0] == '[' && h[len(h)-1] == ']' {
+		return h[1 : len(h)-1]
+	}
+	return h
+}
+
+// addrPortOf parses an IP-literal host and a decimal port.
+func addrPortOf(host, port string) (netip.AddrPort, bool) {
+	ip, err := netip.ParseAddr(unbracketHost(host))
+	if err != nil {
+		return netip.AddrPort{}, false
+	}
+	p, err := strconv.ParseUint(port, 10, 16)
+	if err != nil {
+		return netip.AddrPort{}, false
+	}
+	return netip.AddrPortFrom(ip, uint16(p)), true
+}
+
+// parseCCBSafeAddr parses one entry of a sinful's addrs= parameter, written by
+// condor_sockaddr::to_ccb_safe_string: the IP with each ':' replaced by '-',
+// then '-' and the port, e.g. "192.0.2.1-9618" or "[2001-db8--1]-9618".
+func parseCCBSafeAddr(entry string) (netip.AddrPort, bool) {
+	i := strings.LastIndexByte(entry, '-')
+	if i < 0 {
+		return netip.AddrPort{}, false
+	}
+	return addrPortOf(strings.ReplaceAll(entry[:i], "-", ":"), entry[i+1:])
 }
 
 // validateFSChannelBoundPath validates a channel-binding FS-auth directory: the

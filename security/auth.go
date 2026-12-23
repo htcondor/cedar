@@ -320,6 +320,23 @@ type SecurityConfig struct {
 	// the same binding a client that reports no id gets.
 	SharedPortID string
 
+	// CommandSinful is the server's own advertised command address -- the
+	// sinful it publishes as MyAddress, with its sock, addrs, PrivAddr and
+	// other parameters -- or empty. FS channel binding uses it the way C++
+	// uses the daemon's own command sinful: an extension naming an endpoint
+	// other than this connection's local address is still accepted when the
+	// advertised sinful points to it (Sinful::addressPointsToMe). That is
+	// what lets a server reached through TCP_FORWARDING_HOST, NAT or a
+	// private address verify a client that dialed the address it advertises.
+	// Empty means the extension must name the local address.
+	CommandSinful string
+
+	// SharedPortDefaultID is SHARED_PORT_DEFAULT_ID, the shared-port id a
+	// sinful without one reaches. It is consulted only alongside
+	// CommandSinful, as Sinful::addressPointsToMe consults it. Empty means
+	// "collector", HTCondor's default.
+	SharedPortDefaultID string
+
 	// AuthRequired mirrors HTCondor's ATTR_SEC_AUTH_REQUIRED on a server
 	// response: when authentication is enacted (Authentication="YES"), it records
 	// whether authentication is mandatory. nil means the attribute was absent,
