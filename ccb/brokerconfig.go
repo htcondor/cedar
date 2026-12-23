@@ -58,6 +58,8 @@ var brokerFieldDispositions = map[string]brokerDisposition{
 	"FSLocalDir":                   dispositionCarried,
 	"FSRemoteDir":                  dispositionCarried,
 	"SharedPortID":                 dispositionCarried, // read only by verifyServerChannelBindingExt, server-side; inert on a client leg
+	"CommandSinful":                dispositionCarried, // read only by verifyServerChannelBindingExt, server-side; inert on a client leg
+	"SharedPortDefaultID":          dispositionCarried, // read only by verifyServerChannelBindingExt, server-side; inert on a client leg
 	"AuthRequired":                 dispositionCarried,
 	"PostAuthPolicy":               dispositionCarried, // server-side hook; inert on a client leg
 	"SessionAttrs":                 dispositionCarried, // server-side; inert on a client leg
