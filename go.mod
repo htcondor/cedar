@@ -2,7 +2,7 @@ module github.com/htcondor/cedar
 
 go 1.26.0
 
-require github.com/PelicanPlatform/classad v0.55.0
+require github.com/PelicanPlatform/classad v0.57.1
 
 require golang.org/x/crypto v0.62.0
 
